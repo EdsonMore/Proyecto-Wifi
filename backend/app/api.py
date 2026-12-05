@@ -129,7 +129,12 @@ def dashboard(db: Session = Depends(get_db)) -> list[DashboardSite]:
         if last_seen and last_seen.tzinfo is None:
             last_seen = last_seen.replace(tzinfo=timezone.utc)
         age = (current - last_seen).total_seconds() if last_seen else None
-        site_status = "offline" if age is None or age > settings.telemetry_stale_seconds else "online"
+        if age is None or age > settings.telemetry_stale_seconds:
+            site_status = "offline"
+        elif site.internet_reachable is False or (site.latency_ms is not None and site.latency_ms > settings.degraded_latency_ms):
+            site_status = "degraded"
+        else:
+            site_status = "online"
         present = [device for device in devices if device.is_present]
         measurements = list(db.scalars(select(HealthMeasurement).where(HealthMeasurement.site_id == site.id).order_by(HealthMeasurement.measured_at.desc()).limit(12)))
         result.append(

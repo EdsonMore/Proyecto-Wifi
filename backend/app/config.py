@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     database_url: str = DEFAULT_DATABASE_URL
     cors_origins: str = "http://localhost:5173"
     telemetry_stale_seconds: int = 90
+    degraded_latency_ms: float = 300
 
 
 @lru_cache
