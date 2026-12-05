@@ -7,8 +7,10 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
+from . import notifications
 from .device_types import classify_device
-from .models import Agent, Device, HealthMeasurement, PresenceEvent, Site, User
+from .notifications import compute_transitions, format_message
+from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
     AgentResponse,
@@ -17,6 +19,8 @@ from .schemas import (
     DeviceUpdate,
     HealthMeasurementResponse,
     LoginIn,
+    NotificationChannelCreate,
+    NotificationChannelResponse,
     SiteCreate,
     SiteResponse,
     SnapshotIn,
@@ -70,6 +74,20 @@ def create_user(payload: UserCreate, _: User = Depends(require_admin), db: Sessi
     db.commit()
     db.refresh(user)
     return user
+
+
+@router.post("/notification-channels", response_model=NotificationChannelResponse, status_code=status.HTTP_201_CREATED)
+def create_channel(payload: NotificationChannelCreate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> NotificationChannel:
+    channel = NotificationChannel(kind=payload.kind, name=payload.name, target=payload.target)
+    db.add(channel)
+    db.commit()
+    db.refresh(channel)
+    return NotificationChannelResponse.from_channel(channel)
+
+
+@router.get("/notification-channels", response_model=list[NotificationChannelResponse])
+def list_channels(_: User = Depends(current_user), db: Session = Depends(get_db)) -> list[NotificationChannelResponse]:
+    return [NotificationChannelResponse.from_channel(channel) for channel in db.scalars(select(NotificationChannel).order_by(NotificationChannel.name))]
 
 
 @router.get("/auth/me", response_model=UserResponse)
@@ -153,13 +171,52 @@ def ingest_snapshot(
         device.is_present = True
         device.last_seen_at = captured_at
     site = db.get(Site, agent.site_id)
+    previous = _site_alert_state(db, site)
     site.last_seen_at = captured_at
     site.internet_reachable = payload.internet_reachable
     site.latency_ms = payload.latency_ms
     if payload.internet_reachable is not None:
         db.add(HealthMeasurement(site_id=agent.site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
     db.commit()
+    current = _site_alert_state(db, site)
+    for transition, alert in compute_transitions(previous, current):
+        dispatch_alert(db, site.name, transition, alert)
     return SnapshotResponse(received_devices=len(devices), processed_at=now())
+
+
+def _site_alert_state(db: Session, site: Site) -> dict:
+    devices = list(db.scalars(select(Device).where(Device.site_id == site.id)))
+    alerts = []
+    if any(device.category == "unknown" and device.is_present for device in devices):
+        alerts.append("unknown_devices")
+    if any(device.category == "critical" and device.is_present for device in devices):
+        alerts.append("critical_device")
+    if site.internet_reachable is False:
+        alerts.append("internet_down")
+    return {"alerts": alerts}
+
+
+def dispatch_alert(db: Session, site_name: str, transition: str, alert: str) -> None:
+    text = format_message(site_name, transition, alert)
+    for channel in db.scalars(select(NotificationChannel).where(NotificationChannel.enabled.is_(True))):
+        try:
+            send_channel(channel, text)
+        except Exception:
+            continue
+
+
+def send_channel(channel: NotificationChannel, text: str) -> None:
+    if channel.kind == "webhook":
+        notifications.send_webhook(channel.target, text)
+    elif channel.kind == "telegram":
+        bot_token, chat_id = channel.target.split("|", 1)
+        notifications.send_telegram(bot_token, chat_id, text)
+    elif channel.kind == "whatsapp":
+        phone_number_id, access_token, to = channel.target.split("|", 2)
+        notifications.send_whatsapp(phone_number_id, access_token, to, text)
+    elif channel.kind == "email":
+        host, port, username, password, sender, recipients = channel.target.split("|", 5)
+        notifications.send_email(host, int(port), username or None, password or None, sender, recipients.split(","), "Alerta de continuidad", text)
 
 
 @router.get("/sites/{site_id}/presence", response_model=list[PresenceEventResponse])

@@ -67,6 +67,30 @@ class TokenResponse(BaseModel):
     role: str
 
 
+class NotificationChannelCreate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    kind: Annotated[str, Field(pattern=r"^(webhook|telegram|email|whatsapp)$")]
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    target: Annotated[str, Field(min_length=3, max_length=500)]
+
+
+class NotificationChannelResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    kind: str
+    name: str
+    enabled: bool
+    target_hint: str
+
+    @classmethod
+    def from_channel(cls, channel) -> "NotificationChannelResponse":
+        return cls(id=channel.id, kind=channel.kind, name=channel.name, enabled=channel.enabled, target_hint=_mask(channel.target))
+
+
+def _mask(value: str) -> str:
+    return value[:4] + "••••" if len(value) > 4 else "••••"
+
+
 class SnapshotDevice(BaseModel):
     model_config = ConfigDict(strict=True)
     mac_address: str
