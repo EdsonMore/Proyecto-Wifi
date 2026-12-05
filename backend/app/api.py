@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
+from .device_types import classify_device
 from .models import Agent, Device, HealthMeasurement, PresenceEvent, Site
 from .schemas import (
     AgentCreate,
@@ -95,10 +96,13 @@ def ingest_snapshot(
             db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
         elif not device.is_present:
             db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
+        classification = classify_device(item.mac_address, item.ip_address, item.hostname)
         device.ip_address = item.ip_address
         device.hostname = item.hostname
-        device.manufacturer = item.manufacturer
-        device.category = item.category
+        device.manufacturer = item.manufacturer or classification.manufacturer
+        device.device_type = classification.device_type
+        if item.category != "unknown" or device.category is None:
+            device.category = item.category
         device.is_present = True
         device.last_seen_at = captured_at
     site = db.get(Site, agent.site_id)

@@ -75,27 +75,40 @@ class DeviceUpdate(BaseModel):
     hostname: Annotated[str, Field(max_length=255)] | None = None
 
 
-class HealthMeasurementResponse(BaseModel):
+def as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+class UtcModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _force_utc(cls, value):
+        return as_utc(value) if isinstance(value, datetime) else value
+
+
+class HealthMeasurementResponse(UtcModel):
     internet_reachable: bool
     latency_ms: float | None
     measured_at: datetime
 
 
-class PresenceEventResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class PresenceEventResponse(UtcModel):
     id: int
     mac_address: str
     event_type: str
     occurred_at: datetime
 
 
-class DashboardDevice(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class DashboardDevice(UtcModel):
     mac_address: str
     ip_address: str | None
     hostname: str | None
     manufacturer: str | None
+    device_type: str
     category: str
     is_present: bool
     last_seen_at: datetime
@@ -110,6 +123,12 @@ class DashboardSite(BaseModel):
     present_device_count: int
     unknown_device_count: int
     last_seen_at: datetime | None
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("last_seen_at", mode="after")
+    @classmethod
+    def _utc_last_seen(cls, value):
+        return as_utc(value)
     internet_status: str
     latency_ms: float | None
     alerts: list[str]
