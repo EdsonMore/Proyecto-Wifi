@@ -33,6 +33,12 @@ python agent/main.py --server http://localhost:8000 --agent-id ID_DEL_AGENTE --t
 
 Puedes cambiar el intervalo con `--interval 30`. El token se valida en cada ingesta.
 
+Estados de una sede:
+
+- `online`: telemetría reciente, Internet responde y latencia normal.
+- `degraded`: telemetría reciente, pero Internet no responde o la latencia supera `DEGRADED_LATENCY_MS` (300 ms por defecto).
+- `offline`: sin telemetría dentro de `TELEMETRY_STALE_SECONDS` (90 s por defecto).
+
 ## Frontend
 
 Usa pnpm desde la carpeta `frontend`:
