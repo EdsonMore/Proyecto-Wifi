@@ -7,9 +7,8 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
-from . import notifications
 from .device_types import classify_device
-from .notifications import compute_transitions, format_message
+from .notifications import compute_transitions, dispatch_alert
 from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
@@ -196,27 +195,7 @@ def _site_alert_state(db: Session, site: Site) -> dict:
     return {"alerts": alerts}
 
 
-def dispatch_alert(db: Session, site_name: str, transition: str, alert: str) -> None:
-    text = format_message(site_name, transition, alert)
-    for channel in db.scalars(select(NotificationChannel).where(NotificationChannel.enabled.is_(True))):
-        try:
-            send_channel(channel, text)
-        except Exception:
-            continue
 
-
-def send_channel(channel: NotificationChannel, text: str) -> None:
-    if channel.kind == "webhook":
-        notifications.send_webhook(channel.target, text)
-    elif channel.kind == "telegram":
-        bot_token, chat_id = channel.target.split("|", 1)
-        notifications.send_telegram(bot_token, chat_id, text)
-    elif channel.kind == "whatsapp":
-        phone_number_id, access_token, to = channel.target.split("|", 2)
-        notifications.send_whatsapp(phone_number_id, access_token, to, text)
-    elif channel.kind == "email":
-        host, port, username, password, sender, recipients = channel.target.split("|", 5)
-        notifications.send_email(host, int(port), username or None, password or None, sender, recipients.split(","), "Alerta de continuidad", text)
 
 
 @router.get("/sites/{site_id}/presence", response_model=list[PresenceEventResponse])

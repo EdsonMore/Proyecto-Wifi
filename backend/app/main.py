@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -11,6 +12,7 @@ from .config import get_settings
 from .db import ensure_schema, engine, SessionLocal
 from .models import User
 from .security import hash_password
+from .watchdog import run_watchdog
 from . import models
 
 
@@ -29,7 +31,11 @@ def bootstrap_admin() -> None:
 async def lifespan(app: FastAPI):
     ensure_schema(engine)
     bootstrap_admin()
-    yield
+    task = asyncio.create_task(run_watchdog(get_settings().watchdog_interval_seconds))
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 settings = get_settings()

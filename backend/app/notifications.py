@@ -3,6 +3,10 @@ from email.message import EmailMessage
 from typing import Iterable
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .models import NotificationChannel
 
 ALERT_NAMES = {
     "unknown_devices": "Equipo desconocido conectado",
@@ -50,6 +54,29 @@ def send_whatsapp(phone_number_id: str, access_token: str, to: str, text: str, c
         timeout=10,
     )
     response.raise_for_status()
+
+
+def dispatch_alert(db: Session, site_name: str, transition: str, alert: str) -> None:
+    text = format_message(site_name, transition, alert)
+    for channel in db.scalars(select(NotificationChannel).where(NotificationChannel.enabled.is_(True))):
+        try:
+            send_channel(channel, text)
+        except Exception:
+            continue
+
+
+def send_channel(channel: NotificationChannel, text: str) -> None:
+    if channel.kind == "webhook":
+        send_webhook(channel.target, text)
+    elif channel.kind == "telegram":
+        bot_token, chat_id = channel.target.split("|", 1)
+        send_telegram(bot_token, chat_id, text)
+    elif channel.kind == "whatsapp":
+        phone_number_id, access_token, to = channel.target.split("|", 2)
+        send_whatsapp(phone_number_id, access_token, to, text)
+    elif channel.kind == "email":
+        host, port, username, password, sender, recipients = channel.target.split("|", 5)
+        send_email(host, int(port), username or None, password or None, sender, recipients.split(","), "Alerta de continuidad", text)
 
 
 def send_email(host: str, port: int, username: str | None, password: str | None, sender: str, recipients: Iterable[str], subject: str, text: str) -> None:

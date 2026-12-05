@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     degraded_latency_ms: float = 300
     secret_key: str = "dev-only-change-me-please-0123456789"
     session_ttl_seconds: int = 43200
+    watchdog_interval_seconds: int = 30
     admin_email: str | None = None
     admin_password: str | None = None
 

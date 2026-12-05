@@ -21,6 +21,7 @@ class Site(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     internet_reachable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     latency_ms: Mapped[float | None] = mapped_column(nullable=True)
+    is_silent: Mapped[bool] = mapped_column(Boolean, default=False)
     agents: Mapped[list["Agent"]] = relationship(back_populates="site", cascade="all, delete-orphan")
     devices: Mapped[list["Device"]] = relationship(back_populates="site", cascade="all, delete-orphan")
 
