@@ -146,6 +146,7 @@ def dashboard(db: Session = Depends(get_db)) -> list[DashboardSite]:
                     latency_ms=site.latency_ms,
                     alerts=(
                         (["unknown_devices"] if any(device.category == "unknown" and device.is_present for device in devices) else [])
+                        + (["critical_device"] if any(device.category == "critical" and device.is_present for device in devices) else [])
                         + (["internet_down"] if site.internet_reachable is False else [])
                     ),
                     recent_events=[PresenceEventResponse.model_validate(event) for event in db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site.id).order_by(PresenceEvent.occurred_at.desc()).limit(5))],
