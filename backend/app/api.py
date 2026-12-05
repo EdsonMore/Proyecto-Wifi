@@ -1,0 +1,158 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+from .db import get_db
+from .models import Agent, Device, HealthMeasurement, PresenceEvent, Site
+from .schemas import (
+    AgentCreate,
+    AgentResponse,
+    DashboardDevice,
+    DashboardSite,
+    DeviceUpdate,
+    HealthMeasurementResponse,
+    SiteCreate,
+    SiteResponse,
+    SnapshotIn,
+    PresenceEventResponse,
+    SnapshotResponse,
+)
+
+router = APIRouter(prefix="/api/v1")
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@router.post("/sites", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
+def create_site(payload: SiteCreate, db: Session = Depends(get_db)) -> Site:
+    site = Site(name=payload.name, location=payload.location)
+    db.add(site)
+    db.commit()
+    db.refresh(site)
+    return site
+
+
+@router.post("/agents", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)
+def create_agent(payload: AgentCreate, db: Session = Depends(get_db)) -> Agent:
+    if db.get(Site, payload.site_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
+    agent = Agent(site_id=payload.site_id, name=payload.name, token=payload.token)
+    db.add(agent)
+    db.commit()
+    db.refresh(agent)
+    return agent
+
+
+@router.patch("/sites/{site_id}/devices/{mac_address}", response_model=DashboardDevice)
+def update_device(site_id: str, mac_address: str, payload: DeviceUpdate, db: Session = Depends(get_db)) -> Device:
+    normalized_mac = mac_address.replace("-", ":").lower()
+    device = db.scalar(select(Device).where(Device.site_id == site_id, Device.mac_address == normalized_mac))
+    if device is None:
+        raise HTTPException(status_code=404, detail={"code": "DEVICE_NOT_FOUND", "message": "Device not found"})
+    if payload.category is not None:
+        device.category = payload.category
+    if payload.hostname is not None:
+        device.hostname = payload.hostname
+    db.commit()
+    db.refresh(device)
+    return device
+
+
+@router.post("/agents/{agent_id}/snapshots", response_model=SnapshotResponse)
+def ingest_snapshot(
+    agent_id: str,
+    payload: SnapshotIn,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> SnapshotResponse:
+    agent = db.get(Agent, agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail={"code": "AGENT_NOT_FOUND", "message": "Agent not found"})
+    if authorization != f"Bearer {agent.token}":
+        raise HTTPException(status_code=401, detail={"code": "INVALID_AGENT_TOKEN", "message": "Invalid agent token"})
+
+    captured_at = payload.captured_at
+    if captured_at.tzinfo is None:
+        captured_at = captured_at.replace(tzinfo=timezone.utc)
+    devices = payload.unique_devices()
+    existing = {device.mac_address: device for device in db.scalars(select(Device).where(Device.site_id == agent.site_id))}
+    incoming = {item.mac_address for item in devices}
+    for device in existing.values():
+        if device.is_present and device.mac_address not in incoming:
+            db.add(PresenceEvent(site_id=agent.site_id, mac_address=device.mac_address, event_type="disconnected", occurred_at=captured_at))
+        device.is_present = False
+    for item in devices:
+        device = existing.get(item.mac_address)
+        if device is None:
+            device = Device(site_id=agent.site_id, mac_address=item.mac_address)
+            db.add(device)
+            db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
+        elif not device.is_present:
+            db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
+        device.ip_address = item.ip_address
+        device.hostname = item.hostname
+        device.manufacturer = item.manufacturer
+        device.category = item.category
+        device.is_present = True
+        device.last_seen_at = captured_at
+    site = db.get(Site, agent.site_id)
+    site.last_seen_at = captured_at
+    site.internet_reachable = payload.internet_reachable
+    site.latency_ms = payload.latency_ms
+    if payload.internet_reachable is not None:
+        db.add(HealthMeasurement(site_id=agent.site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
+    db.commit()
+    return SnapshotResponse(received_devices=len(devices), processed_at=now())
+
+
+@router.get("/sites/{site_id}/presence", response_model=list[PresenceEventResponse])
+def presence(site_id: str, db: Session = Depends(get_db)) -> list[PresenceEvent]:
+    if db.get(Site, site_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
+    return list(db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site_id).order_by(PresenceEvent.occurred_at.desc()).limit(50)))
+
+
+@router.get("/dashboard", response_model=list[DashboardSite])
+def dashboard(db: Session = Depends(get_db)) -> list[DashboardSite]:
+    settings = get_settings()
+    current = now()
+    result = []
+    for site in db.scalars(select(Site).order_by(Site.name)):
+        devices = list(site.devices)
+        last_seen = site.last_seen_at
+        if last_seen and last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        age = (current - last_seen).total_seconds() if last_seen else None
+        site_status = "offline" if age is None or age > settings.telemetry_stale_seconds else "online"
+        present = [device for device in devices if device.is_present]
+        measurements = list(db.scalars(select(HealthMeasurement).where(HealthMeasurement.site_id == site.id).order_by(HealthMeasurement.measured_at.desc()).limit(12)))
+        result.append(
+            DashboardSite(
+                id=site.id,
+                name=site.name,
+                location=site.location,
+                status=site_status,
+                device_count=len(devices),
+                present_device_count=len(present),
+                    unknown_device_count=sum(device.category == "unknown" and device.is_present for device in devices),
+                    last_seen_at=site.last_seen_at,
+                    internet_status=("healthy" if site.internet_reachable is True else "down" if site.internet_reachable is False else "unknown"),
+                    latency_ms=site.latency_ms,
+                    alerts=(
+                        (["unknown_devices"] if any(device.category == "unknown" and device.is_present for device in devices) else [])
+                        + (["internet_down"] if site.internet_reachable is False else [])
+                    ),
+                    recent_events=[PresenceEventResponse.model_validate(event) for event in db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site.id).order_by(PresenceEvent.occurred_at.desc()).limit(5))],
+                    health_history=[HealthMeasurementResponse.model_validate(measurement) for measurement in measurements],
+                    availability_percent=round(sum(measurement.internet_reachable for measurement in measurements) / max(1, len(measurements)) * 100, 1),
+                    average_latency_ms=(round(sum(measurement.latency_ms for measurement in measurements if measurement.latency_ms is not None) / len([measurement for measurement in measurements if measurement.latency_ms is not None]), 1) if any(measurement.latency_ms is not None for measurement in measurements) else None),
+                    devices=[DashboardDevice.model_validate(device) for device in devices],
+            )
+        )
+    return result

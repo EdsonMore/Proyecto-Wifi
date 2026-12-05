@@ -1,0 +1,120 @@
+import re
+from datetime import datetime, timezone
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MAC_PATTERN = re.compile(r"^[0-9a-f]{12}$")
+
+
+def normalize_mac(value: str) -> str:
+    compact = value.replace(":", "").replace("-", "").lower()
+    if not MAC_PATTERN.fullmatch(compact):
+        raise ValueError("invalid MAC address")
+    return ":".join(compact[index : index + 2] for index in range(0, 12, 2))
+
+
+class SiteCreate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    location: Annotated[str, Field(max_length=200)] = ""
+
+
+class SiteResponse(SiteCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    last_seen_at: datetime | None
+
+
+class AgentCreate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    site_id: str
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    token: Annotated[str, Field(min_length=16, max_length=128)]
+
+
+class AgentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    site_id: str
+    name: str
+    token: str
+
+
+class SnapshotDevice(BaseModel):
+    model_config = ConfigDict(strict=True)
+    mac_address: str
+    ip_address: str | None = None
+    hostname: str | None = None
+    manufacturer: str | None = None
+    category: Annotated[str, Field(pattern=r"^(critical|authorized|guest|unknown)$")] = "unknown"
+
+    @field_validator("mac_address")
+    @classmethod
+    def validate_mac(cls, value: str) -> str:
+        return normalize_mac(value)
+
+
+class SnapshotIn(BaseModel):
+    captured_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    devices: list[SnapshotDevice] = Field(default_factory=list, max_length=2000)
+    internet_reachable: bool | None = None
+    latency_ms: float | None = Field(default=None, ge=0, le=60000)
+
+    def unique_devices(self) -> list[SnapshotDevice]:
+        return list({device.mac_address: device for device in self.devices}.values())
+
+
+class SnapshotResponse(BaseModel):
+    received_devices: int
+    processed_at: datetime
+
+
+class DeviceUpdate(BaseModel):
+    category: Annotated[str, Field(pattern=r"^(critical|authorized|guest|unknown)$")] | None = None
+    hostname: Annotated[str, Field(max_length=255)] | None = None
+
+
+class HealthMeasurementResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    internet_reachable: bool
+    latency_ms: float | None
+    measured_at: datetime
+
+
+class PresenceEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    mac_address: str
+    event_type: str
+    occurred_at: datetime
+
+
+class DashboardDevice(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    mac_address: str
+    ip_address: str | None
+    hostname: str | None
+    manufacturer: str | None
+    category: str
+    is_present: bool
+    last_seen_at: datetime
+
+
+class DashboardSite(BaseModel):
+    id: str
+    name: str
+    location: str
+    status: str
+    device_count: int
+    present_device_count: int
+    unknown_device_count: int
+    last_seen_at: datetime | None
+    internet_status: str
+    latency_ms: float | None
+    alerts: list[str]
+    recent_events: list[PresenceEventResponse]
+    health_history: list[HealthMeasurementResponse]
+    availability_percent: float
+    average_latency_ms: float | None
+    devices: list[DashboardDevice]
