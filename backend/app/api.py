@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
 from .device_types import classify_device
-from .models import Agent, Device, HealthMeasurement, PresenceEvent, Site
+from .models import Agent, Device, HealthMeasurement, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
     AgentResponse,
@@ -16,18 +16,65 @@ from .schemas import (
     DashboardSite,
     DeviceUpdate,
     HealthMeasurementResponse,
+    LoginIn,
     SiteCreate,
     SiteResponse,
     SnapshotIn,
     PresenceEventResponse,
     SnapshotResponse,
+    TokenResponse,
+    UserCreate,
+    UserResponse,
 )
+from .security import hash_password, issue_token, read_token, verify_password
 
 router = APIRouter(prefix="/api/v1")
 
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def current_user(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión requerida"})
+    claims = read_token(authorization.removeprefix("Bearer "))
+    user = db.get(User, claims["sub"]) if claims else None
+    if user is None:
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
+    return user
+
+
+def require_admin(user: User = Depends(current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Se requiere rol administrador"})
+    return user
+
+
+@router.post("/auth/login", response_model=TokenResponse)
+def login(payload: LoginIn, db: Session = Depends(get_db)) -> TokenResponse:
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail={"code": "INVALID_CREDENTIALS", "message": "Correo o contraseña incorrectos"})
+    token = issue_token(user_id=user.id, role=user.role, ttl_seconds=get_settings().session_ttl_seconds)
+    return TokenResponse(access_token=token, role=user.role)
+
+
+@router.post("/auth/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def create_user(payload: UserCreate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> User:
+    email = payload.email.lower()
+    if db.scalar(select(User).where(User.email == email)) is not None:
+        raise HTTPException(status_code=409, detail={"code": "EMAIL_TAKEN", "message": "Ya existe un usuario con ese correo"})
+    user = User(email=email, password_hash=hash_password(payload.password), role=payload.role)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@router.get("/auth/me", response_model=UserResponse)
+def me(user: User = Depends(current_user)) -> User:
+    return user
 
 
 @router.post("/sites", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
@@ -123,7 +170,7 @@ def presence(site_id: str, db: Session = Depends(get_db)) -> list[PresenceEvent]
 
 
 @router.get("/dashboard", response_model=list[DashboardSite])
-def dashboard(db: Session = Depends(get_db)) -> list[DashboardSite]:
+def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) -> list[DashboardSite]:
     settings = get_settings()
     current = now()
     result = []

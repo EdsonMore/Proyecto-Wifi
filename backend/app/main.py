@@ -4,15 +4,31 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from sqlalchemy import select
+
 from .api import router
 from .config import get_settings
-from .db import ensure_schema, engine
+from .db import ensure_schema, engine, SessionLocal
+from .models import User
+from .security import hash_password
 from . import models
+
+
+def bootstrap_admin() -> None:
+    settings = get_settings()
+    if not settings.admin_email or not settings.admin_password:
+        return
+    with SessionLocal() as session:
+        email = settings.admin_email.lower()
+        if session.scalar(select(User).where(User.email == email)) is None:
+            session.add(User(email=email, password_hash=hash_password(settings.admin_password), role="admin"))
+            session.commit()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_schema(engine)
+    bootstrap_admin()
     yield
 
 

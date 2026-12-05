@@ -8,7 +8,7 @@ from app.main import app
 from app.models import Site
 
 
-def test_site_without_recent_telemetry_is_offline():
+def test_site_without_recent_telemetry_is_offline(session_headers):
     with TestClient(app) as client:
         site = client.post("/api/v1/sites", json={"name": "Sede Sin Senal"}).json()
         token = f"token-{uuid4()}"
@@ -23,7 +23,7 @@ def test_site_without_recent_telemetry_is_offline():
             db_site.last_seen_at = datetime.now(timezone.utc) - timedelta(hours=1)
             session.commit()
 
-        dashboard = client.get("/api/v1/dashboard").json()
+        dashboard = client.get("/api/v1/dashboard", headers=session_headers).json()
         current_site = next(item for item in dashboard if item["id"] == site["id"])
 
         assert current_site["status"] == "offline"

@@ -41,6 +41,32 @@ class AgentResponse(BaseModel):
     token: str
 
 
+class UserCreate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    email: Annotated[str, Field(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")]
+    password: Annotated[str, Field(min_length=10, max_length=128)]
+    role: Annotated[str, Field(pattern=r"^(admin|viewer)$")] = "viewer"
+
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    email: str
+    role: str
+
+
+class LoginIn(BaseModel):
+    model_config = ConfigDict(strict=True)
+    email: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    role: str
+
+
 class SnapshotDevice(BaseModel):
     model_config = ConfigDict(strict=True)
     mac_address: str
