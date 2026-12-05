@@ -174,6 +174,8 @@ def ingest_snapshot(
     site.last_seen_at = captured_at
     site.internet_reachable = payload.internet_reachable
     site.latency_ms = payload.latency_ms
+    if payload.download_mbps is not None:
+        site.download_mbps = payload.download_mbps
     if payload.internet_reachable is not None:
         db.add(HealthMeasurement(site_id=agent.site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
     db.commit()
@@ -236,6 +238,7 @@ def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) ->
                     last_seen_at=site.last_seen_at,
                     internet_status=("healthy" if site.internet_reachable is True else "down" if site.internet_reachable is False else "unknown"),
                     latency_ms=site.latency_ms,
+                    download_mbps=site.download_mbps,
                     alerts=(
                         (["unknown_devices"] if any(device.category == "unknown" and device.is_present for device in devices) else [])
                         + (["critical_device"] if any(device.category == "critical" and device.is_present for device in devices) else [])

@@ -28,6 +28,8 @@ def ensure_schema(database_engine=engine) -> None:
             connection.execute(text("ALTER TABLE sites ADD COLUMN latency_ms FLOAT"))
         if "is_silent" not in columns:
             connection.execute(text("ALTER TABLE sites ADD COLUMN is_silent BOOLEAN DEFAULT 0"))
+        if "download_mbps" not in columns:
+            connection.execute(text("ALTER TABLE sites ADD COLUMN download_mbps FLOAT"))
         device_columns = {column["name"] for column in inspect(database_engine).get_columns("devices")}
         if "device_type" not in device_columns:
             connection.execute(text("ALTER TABLE devices ADD COLUMN device_type VARCHAR(30) DEFAULT 'unknown'"))

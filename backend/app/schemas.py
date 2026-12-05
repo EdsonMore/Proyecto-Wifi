@@ -110,6 +110,7 @@ class SnapshotIn(BaseModel):
     devices: list[SnapshotDevice] = Field(default_factory=list, max_length=2000)
     internet_reachable: bool | None = None
     latency_ms: float | None = Field(default=None, ge=0, le=60000)
+    download_mbps: float | None = Field(default=None, ge=0, le=100000)
 
     def unique_devices(self) -> list[SnapshotDevice]:
         return list({device.mac_address: device for device in self.devices}.values())
@@ -181,6 +182,7 @@ class DashboardSite(BaseModel):
         return as_utc(value)
     internet_status: str
     latency_ms: float | None
+    download_mbps: float | None
     alerts: list[str]
     recent_events: list[PresenceEventResponse]
     health_history: list[HealthMeasurementResponse]
