@@ -6,7 +6,7 @@ type Site = {
   id: string;
   name: string;
   location: string;
-  status: 'online' | 'offline' | string;
+  status: 'online' | 'degraded' | 'offline';
   device_count: number;
   present_device_count: number;
   unknown_device_count: number;
@@ -51,7 +51,7 @@ function formatTime(value: string | null) {
 function siteHealth(site: Site): 'critical' | 'warning' | 'ok' | 'offline' {
   if (site.status === 'offline') return 'offline';
   if (site.internet_status === 'down' || site.alerts.includes('critical_device')) return 'critical';
-  if (site.alerts.length > 0) return 'warning';
+  if (site.status === 'degraded' || site.alerts.length > 0) return 'warning';
   return 'ok';
 }
 
