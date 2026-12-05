@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from .config import get_settings
 from .db import get_db
 from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
+from .report import build_site_report_pdf
 from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
@@ -87,6 +88,27 @@ def create_channel(payload: NotificationChannelCreate, _: User = Depends(require
 @router.get("/notification-channels", response_model=list[NotificationChannelResponse])
 def list_channels(_: User = Depends(current_user), db: Session = Depends(get_db)) -> list[NotificationChannelResponse]:
     return [NotificationChannelResponse.from_channel(channel) for channel in db.scalars(select(NotificationChannel).order_by(NotificationChannel.name))]
+
+
+@router.get("/sites/{site_id}/report.pdf")
+def site_report(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> Response:
+    site = db.get(Site, site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
+    dashboard_site = next(item for item in dashboard(_, db) if item.id == site_id)
+    present = [(device.mac_address, device.ip_address, device.device_type) for device in dashboard_site.devices if device.is_present]
+    pdf = build_site_report_pdf(
+        site_name=site.name,
+        location=site.location,
+        status=dashboard_site.status,
+        internet_status=dashboard_site.internet_status,
+        latency_ms=dashboard_site.latency_ms,
+        download_mbps=dashboard_site.download_mbps,
+        availability_percent=dashboard_site.availability_percent,
+        present_devices=present,
+    )
+    filename = f"informe-{site.name.lower().replace(' ', '-')}.pdf"
+    return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.get("/auth/me", response_model=UserResponse)
