@@ -33,6 +33,7 @@ export async function request<T = unknown>(path: string, options: RequestInit = 
     const body = await response.json().catch(() => null);
     throw new ApiError(body?.detail?.message ?? 'No se pudo completar la operación', response.status);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 

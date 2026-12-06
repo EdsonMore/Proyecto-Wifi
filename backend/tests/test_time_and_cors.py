@@ -28,3 +28,12 @@ def test_cors_preflight_allows_patch_for_device_updates(session_headers):
             headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "PATCH"},
         )
         assert "PATCH" in response.headers.get("access-control-allow-methods", "")
+
+
+def test_cors_preflight_allows_delete_for_site_removal(session_headers):
+    with TestClient(app) as client:
+        response = client.options(
+            "/api/v1/sites/any",
+            headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "DELETE"},
+        )
+        assert "DELETE" in response.headers.get("access-control-allow-methods", "")

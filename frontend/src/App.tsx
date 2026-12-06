@@ -104,13 +104,16 @@ export default function App() {
     request<Me>('/api/v1/auth/me').then(setMe).catch(() => setMe(null));
   }, [authenticated]);
 
+  const [pendingDelete, setPendingDelete] = useState<Site | null>(null);
+
   const deleteSite = async (site: Site) => {
-    if (!window.confirm(`¿Eliminar la sede “${site.name}”? Se borran su agente, equipos e historial.`)) return;
     try {
       await request(`/api/v1/sites/${site.id}`, { method: 'DELETE' });
+      setPendingDelete(null);
       setSelectedId(null);
       await loadDashboard();
     } catch (reason) {
+      setPendingDelete(null);
       setError((reason as Error).message);
     }
   };
@@ -286,7 +289,7 @@ export default function App() {
                 onCategoryChange={updateDevice}
                 onReport={() => downloadReport(selected.id, selected.name).catch((reason: Error) => setError(reason.message))}
                 onEdit={() => setEditing(selected)}
-                onDelete={() => void deleteSite(selected)}
+                onDelete={() => setPendingDelete(selected)}
               />
             )}
           </div>
@@ -307,6 +310,21 @@ export default function App() {
         {showChannels && <ChannelsDialog onClose={() => setShowChannels(false)} onError={setError} />}
 
         {editing && <EditSiteDialog site={editing} onClose={() => setEditing(null)} onSave={(name, location) => void saveSite(editing, name, location)} />}
+
+        {pendingDelete && (
+          <ConfirmDialog
+            title="Eliminar sede"
+            tone="danger"
+            confirmLabel="Eliminar sede"
+            onCancel={() => setPendingDelete(null)}
+            onConfirm={() => void deleteSite(pendingDelete)}
+          >
+            <p>
+              Vas a eliminar <strong>{pendingDelete.name}</strong>. Se borran también su agente, sus equipos y su historial de salud.
+            </p>
+            <p className="muted">Esta acción no se puede deshacer. Si solo quieres dejar de recibir alertas, puedes conservar la sede.</p>
+          </ConfirmDialog>
+        )}
       </main>
     </div>
   );
@@ -541,6 +559,35 @@ function SlaPanel({ siteId }: { siteId: string }) {
         ))}
       </tbody>
     </table>
+  );
+}
+
+function ConfirmDialog({
+  title,
+  tone,
+  confirmLabel,
+  children,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  tone: 'danger' | 'primary';
+  confirmLabel: string;
+  children: React.ReactNode;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }} onKeyDown={(event) => { if (event.key === 'Escape') onCancel(); }}>
+      <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 id="confirm-title">{title}</h2>
+        <div className="confirm-body">{children}</div>
+        <div className="dialog-actions">
+          <button type="button" className="btn ghost" onClick={onCancel} autoFocus>Cancelar</button>
+          <button type="button" className={tone === 'danger' ? 'btn danger' : 'btn primary'} onClick={onConfirm}>{confirmLabel}</button>
+        </div>
+      </div>
+    </div>
   );
 }
 

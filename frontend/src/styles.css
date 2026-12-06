@@ -1050,3 +1050,24 @@ select {
     grid-template-columns: 1fr;
   }
 }
+
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: #e85a69;
+}
+
+.confirm-body {
+  display: grid;
+  gap: 10px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.confirm-body p {
+  margin: 0;
+}
