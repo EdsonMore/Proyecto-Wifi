@@ -10,6 +10,7 @@ from .db import get_db
 from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
 from .report import build_site_report_pdf
+from .anomaly import is_unusual_arrival
 from .scoring import continuity_score
 from .sla import monthly_sla
 from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
@@ -266,7 +267,29 @@ def _site_alert_state(db: Session, site: Site) -> dict:
         alerts.append("critical_device")
     if site.internet_reachable is False:
         alerts.append("internet_down")
+    if _has_unusual_arrival(db, site, devices):
+        alerts.append("unusual_arrival")
     return {"alerts": alerts}
+
+
+def _has_unusual_arrival(db: Session, site: Site, devices: list[Device]) -> bool:
+    history = [event.occurred_at for event in db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site.id, PresenceEvent.event_type == "connected"))]
+    for device in devices:
+        if not device.is_present:
+            continue
+        first_seen = db.scalar(
+            select(PresenceEvent.occurred_at)
+            .where(PresenceEvent.site_id == site.id, PresenceEvent.mac_address == device.mac_address, PresenceEvent.event_type == "connected")
+            .order_by(PresenceEvent.occurred_at)
+            .limit(1)
+        )
+        if first_seen is None:
+            continue
+        if first_seen.tzinfo is None:
+            first_seen = first_seen.replace(tzinfo=timezone.utc)
+        if is_unusual_arrival([h if h.tzinfo else h.replace(tzinfo=timezone.utc) for h in history], first_seen):
+            return True
+    return False
 
 
 
@@ -317,11 +340,7 @@ def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) ->
                         download_mbps=site.download_mbps,
                         incidents=sum(measurement.internet_reachable is False for measurement in measurements),
                     ),
-                    alerts=(
-                        (["unknown_devices"] if any(device.category == "unknown" and device.is_present for device in devices) else [])
-                        + (["critical_device"] if any(device.category == "critical" and device.is_present for device in devices) else [])
-                        + (["internet_down"] if site.internet_reachable is False else [])
-                    ),
+                    alerts=_site_alert_state(db, site)["alerts"],
                     recent_events=[PresenceEventResponse.model_validate(event) for event in db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site.id).order_by(PresenceEvent.occurred_at.desc()).limit(5))],
                     health_history=[HealthMeasurementResponse.model_validate(measurement) for measurement in measurements],
                     availability_percent=round(sum(measurement.internet_reachable for measurement in measurements) / max(1, len(measurements)) * 100, 1),
