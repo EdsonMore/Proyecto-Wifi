@@ -8,3 +8,5 @@ dist/
 frontend/vite.config.js
 frontend/vite.config.d.ts
 /package-lock.json
+.env.local
+frontend/.env.local
