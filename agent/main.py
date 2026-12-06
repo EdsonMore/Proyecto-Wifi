@@ -1,11 +1,14 @@
 import argparse
+import hashlib
 import json
+import os
 import platform
 import ipaddress
 import subprocess
 import socket
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 
@@ -54,7 +57,27 @@ def check_internet() -> tuple[bool, float | None]:
         return False, None
 
 
+AGENT_VERSION = "1.0.0"
 SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.strip().split("."))
+
+
+def is_newer(candidate: str, current: str) -> bool:
+    return _version_tuple(candidate) > _version_tuple(current)
+
+
+def verify_and_install(payload: bytes, expected_sha256: str, target: Path) -> bool:
+    if not expected_sha256:
+        return False
+    if hashlib.sha256(payload).hexdigest() != expected_sha256.lower():
+        return False
+    temporary = target.with_suffix(target.suffix + ".new")
+    temporary.write_bytes(payload)
+    os.replace(temporary, target)
+    return True
 
 
 def measure_download_mbps(url: str = SPEED_TEST_URL, timeout: float = 15.0) -> float | None:
@@ -99,9 +122,24 @@ def send_snapshot(base_url: str, agent_id: str, token: str, snapshot: dict) -> N
         raise RuntimeError(f"El servidor rechazó la telemetría ({response.status_code}): {response.text}")
 
 
+def check_for_update(base_url: str, target: Path = Path(__file__)) -> bool:
+    try:
+        release = httpx.get(f"{base_url.rstrip('/')}/api/v1/agent/release", timeout=10).json()
+        if not is_newer(release["version"], AGENT_VERSION):
+            return False
+        payload = httpx.get(f"{base_url.rstrip('/')}{release['url']}", timeout=30).content
+        installed = verify_and_install(payload, release["sha256"], target)
+    except (httpx.HTTPError, KeyError, ValueError):
+        return False
+    if installed:
+        print(f"Agente actualizado a {release['version']}. Reinicia el agente para usar la nueva versión.", flush=True)
+    return installed
+
+
 def run_agent(base_url: str, agent_id: str, token: str, interval: int, speed_every: int = 6) -> None:
     cycle = 0
     download_mbps = None
+    check_for_update(base_url)
     while True:
         devices = discover_devices()
         internet_reachable, latency_ms = check_internet()

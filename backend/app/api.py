@@ -1,4 +1,6 @@
+import hashlib
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
@@ -139,6 +141,35 @@ def _get_site_or_404(db: Session, site_id: str) -> Site:
     if site is None:
         raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
     return site
+
+
+AGENT_FILE = Path(__file__).resolve().parents[2] / "agent" / "main.py"
+
+
+def _agent_source() -> bytes:
+    return AGENT_FILE.read_bytes()
+
+
+def _agent_version() -> str:
+    for line in _agent_source().decode("utf-8").splitlines():
+        if line.startswith("AGENT_VERSION"):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise HTTPException(status_code=500, detail={"code": "AGENT_VERSION_MISSING", "message": "Agent version not declared"})
+
+
+@router.get("/agent/release")
+def agent_release() -> dict:
+    payload = _agent_source()
+    return {
+        "version": _agent_version(),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "url": "/api/v1/agent/download",
+    }
+
+
+@router.get("/agent/download")
+def agent_download() -> Response:
+    return Response(content=_agent_source(), media_type="text/x-python", headers={"Content-Disposition": 'attachment; filename="main.py"'})
 
 
 @router.get("/sites/{site_id}/sla")
