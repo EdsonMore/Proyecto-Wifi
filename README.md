@@ -101,3 +101,7 @@ Desde el detalle de cada sede, **Descargar informe PDF** genera un documento con
 - Multi-organización (tenants) y facturación.
 - Migraciones formales de base de datos (Alembic); hoy SQLite se migra automáticamente al arrancar.
 - Escaneo de redes sin autorización, bloqueo de intrusos y captura de paquetes.
+
+## Produccion
+
+Define ENVIRONMENT=production y una SECRET_KEY propia de al menos 32 caracteres. Si la clave es la de desarrollo, el servidor no arranca.
