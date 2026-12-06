@@ -6,9 +6,9 @@ from app.main import app
 
 
 def _site_with_snapshot(client: TestClient, headers: dict, payload: dict) -> dict:
-    site = client.post("/api/v1/sites", json={"name": f"Sede {uuid4()}"}).json()
+    site = client.post("/api/v1/sites", json={"name": f"Sede {uuid4()}"}, headers=headers).json()
     token = f"token-{uuid4()}"
-    agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente", "token": token}).json()
+    agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente", "token": token}, headers=headers).json()
     client.post(f"/api/v1/agents/{agent['id']}/snapshots", headers={"Authorization": f"Bearer {token}"}, json=payload)
     dashboard = client.get("/api/v1/dashboard", headers=headers).json()
     return next(item for item in dashboard if item["id"] == site["id"])

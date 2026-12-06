@@ -11,9 +11,9 @@ from app.models import PresenceEvent
 
 def test_new_device_at_unusual_hour_raises_alert(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": f"Sede Anomalia {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede Anomalia {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         with SessionLocal() as db:
             for _ in range(60):
                 db.add(PresenceEvent(site_id=site["id"], mac_address="aa:aa:aa:aa:aa:01", event_type="connected", occurred_at=datetime(2026, 11, 10, 9, tzinfo=timezone.utc)))

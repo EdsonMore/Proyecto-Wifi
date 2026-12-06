@@ -16,9 +16,9 @@ def test_zero_duration_is_safe():
 
 def test_snapshot_stores_download_speed_and_dashboard_exposes_it(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": f"Sede Velocidad {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede Velocidad {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},
@@ -30,9 +30,9 @@ def test_snapshot_stores_download_speed_and_dashboard_exposes_it(session_headers
 
 def test_download_speed_rejects_negative_values(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": f"Sede Vel Neg {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede Vel Neg {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         response = client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},

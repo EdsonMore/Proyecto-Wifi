@@ -10,9 +10,9 @@ from app.models import Site
 
 def test_site_without_recent_telemetry_is_offline(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede Sin Senal"}).json()
+        site = client.post("/api/v1/sites", json={"name": "Sede Sin Senal"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Gateway", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Gateway", "token": token}, headers=session_headers).json()
         client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},

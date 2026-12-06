@@ -7,11 +7,11 @@ from app.main import app
 
 def test_site_snapshot_and_dashboard(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede Central", "location": "Lima"})
+        site = client.post("/api/v1/sites", json={"name": "Sede Central", "location": "Lima"}, headers=session_headers)
         assert site.status_code == 201
         site_id = site.json()["id"]
         token = f"local-agent-token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site_id, "name": "Gateway", "token": token})
+        agent = client.post("/api/v1/agents", json={"site_id": site_id, "name": "Gateway", "token": token}, headers=session_headers)
         assert agent.status_code == 201
         snapshot = client.post(
             f"/api/v1/agents/{agent.json()['id']}/snapshots",
@@ -35,26 +35,26 @@ def test_unknown_agent_is_rejected(session_headers):
 
 def test_snapshot_requires_agent_token(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede Segura"}).json()
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Gateway", "token": f"token-{uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": "Sede Segura"}, headers=session_headers).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Gateway", "token": f"token-{uuid4()}"}, headers=session_headers).json()
         response = client.post(f"/api/v1/agents/{agent['id']}/snapshots", json={"devices": []})
         assert response.status_code == 401
 
 
 def test_agent_creation_returns_token_for_initial_setup(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede Nueva"}).json()
+        site = client.post("/api/v1/sites", json={"name": "Sede Nueva"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente local", "token": token})
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente local", "token": token}, headers=session_headers)
         assert agent.status_code == 201
         assert agent.json()["token"] == token
 
 
 def test_snapshot_accepts_agent_iso_timestamp(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede ISO"}).json()
+        site = client.post("/api/v1/sites", json={"name": "Sede ISO"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente local", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente local", "token": token}, headers=session_headers).json()
         response = client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},

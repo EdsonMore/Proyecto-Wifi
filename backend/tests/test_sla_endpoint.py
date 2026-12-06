@@ -7,9 +7,9 @@ from app.main import app
 
 def test_sla_endpoint_requires_session_and_returns_months(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": f"Sede SLA {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede SLA {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},

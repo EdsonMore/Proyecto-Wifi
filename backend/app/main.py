@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
 from .api import router
+from . import realtime  # noqa: F401  (registra el aviso de cambios)
 from .config import get_settings
 from .db import ensure_schema, engine, SessionLocal
 from .models import User

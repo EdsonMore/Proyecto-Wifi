@@ -6,7 +6,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import NotificationChannel
+from .models import AlertEvent, NotificationChannel
 
 ALERT_NAMES = {
     "unknown_devices": "Equipo desconocido conectado",
@@ -56,8 +56,10 @@ def send_whatsapp(phone_number_id: str, access_token: str, to: str, text: str, c
     response.raise_for_status()
 
 
-def dispatch_alert(db: Session, site_name: str, transition: str, alert: str) -> None:
+def dispatch_alert(db: Session, site_name: str, transition: str, alert: str, site_id: str | None = None) -> None:
     text = format_message(site_name, transition, alert)
+    if site_id is not None:
+        db.add(AlertEvent(site_id=site_id, site_name=site_name, transition=transition, alert=alert))
     for channel in db.scalars(select(NotificationChannel).where(NotificationChannel.enabled.is_(True))):
         try:
             send_channel(channel, text)

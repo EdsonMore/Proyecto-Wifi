@@ -54,11 +54,19 @@ class UserCreate(BaseModel):
     role: Annotated[str, Field(pattern=r"^(admin|viewer)$")] = "viewer"
 
 
+class UserUpdate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    role: Annotated[str, Field(pattern=r"^(admin|viewer)$")] | None = None
+    is_active: bool | None = None
+
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
     email: str
     role: str
+    is_active: bool
+    created_at: datetime
 
 
 class LoginIn(BaseModel):
@@ -114,6 +122,8 @@ class SnapshotDevice(BaseModel):
 class SnapshotIn(BaseModel):
     captured_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     devices: list[SnapshotDevice] = Field(default_factory=list, max_length=2000)
+    network_fingerprint: Annotated[str, Field(max_length=17)] | None = None
+    gateway_ip: Annotated[str, Field(max_length=45)] | None = None
     internet_reachable: bool | None = None
     latency_ms: float | None = Field(default=None, ge=0, le=60000)
     download_mbps: float | None = Field(default=None, ge=0, le=100000)
@@ -145,6 +155,39 @@ class UtcModel(BaseModel):
     @classmethod
     def _force_utc(cls, value):
         return as_utc(value) if isinstance(value, datetime) else value
+
+
+class AuditEventResponse(UtcModel):
+    id: int
+    occurred_at: datetime
+    actor_email: str
+    action: str
+    entity_type: str
+    entity_id: str | None
+    summary: str
+
+
+class AlertEventResponse(UtcModel):
+    id: int
+    site_id: str
+    site_name: str
+    transition: str
+    alert: str
+    occurred_at: datetime
+
+
+class AlertAckResponse(BaseModel):
+    site_id: str
+    alert: str
+    acknowledged_by: str
+    acknowledged_at: datetime
+
+
+class HistoryPoint(UtcModel):
+    bucket: datetime
+    availability_percent: float
+    average_latency_ms: float | None
+    samples: int
 
 
 class HealthMeasurementResponse(UtcModel):
@@ -192,6 +235,7 @@ class DashboardSite(BaseModel):
     download_mbps: float | None
     continuity_score: int
     alerts: list[str]
+    acknowledged_alerts: list[str]
     recent_events: list[PresenceEventResponse]
     health_history: list[HealthMeasurementResponse]
     availability_percent: float

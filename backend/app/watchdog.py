@@ -26,10 +26,10 @@ def check_offline_sites(db: Session) -> None:
         silent = _is_stale(site, current, threshold)
         if silent and not site.is_silent:
             site.is_silent = True
-            dispatch_alert(db, site.name, "raised", "site_offline")
+            dispatch_alert(db, site.name, "raised", "site_offline", site.id)
         elif not silent and site.is_silent:
             site.is_silent = False
-            dispatch_alert(db, site.name, "resolved", "site_offline")
+            dispatch_alert(db, site.name, "resolved", "site_offline", site.id)
     db.commit()
 
 

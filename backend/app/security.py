@@ -3,7 +3,9 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
+from collections import defaultdict, deque
 
 from .config import get_settings
 
@@ -11,6 +13,38 @@ SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
 KEY_LEN = 32
+MAX_FAILED_LOGINS = 5
+LOGIN_WINDOW_SECONDS = 900
+
+
+class LoginThrottle:
+    def __init__(self, max_failures: int, window_seconds: int) -> None:
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _recent(self, key: str) -> deque[float]:
+        failures = self._failures[key]
+        cutoff = time.monotonic() - self.window_seconds
+        while failures and failures[0] < cutoff:
+            failures.popleft()
+        return failures
+
+    def is_blocked(self, key: str) -> bool:
+        with self._lock:
+            return len(self._recent(key)) >= self.max_failures
+
+    def record_failure(self, key: str) -> None:
+        with self._lock:
+            self._recent(key).append(time.monotonic())
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
+login_throttle = LoginThrottle(MAX_FAILED_LOGINS, LOGIN_WINDOW_SECONDS)
 
 
 def hash_password(password: str) -> str:

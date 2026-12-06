@@ -20,9 +20,9 @@ def test_watchdog_notifies_once_when_site_goes_silent(session_headers, monkeypat
     monkeypatch.setattr(notifications, "send_webhook", lambda url, text, client=None: sent.append(text))
     with TestClient(app) as client:
         client.post("/api/v1/notification-channels", json={"kind": "webhook", "name": "W", "target": "https://example.com/h"}, headers=session_headers)
-        site = client.post("/api/v1/sites", json={"name": f"Sede Silencio {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede Silencio {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         client.post(f"/api/v1/agents/{agent['id']}/snapshots", headers={"Authorization": f"Bearer {token}"}, json={"devices": []})
 
     with SessionLocal() as db:

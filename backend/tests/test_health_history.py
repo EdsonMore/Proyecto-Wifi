@@ -7,9 +7,9 @@ from app.main import app
 
 def test_dashboard_reports_recent_internet_health(session_headers):
     with TestClient(app) as client:
-        site = client.post("/api/v1/sites", json={"name": "Sede SLA"}).json()
+        site = client.post("/api/v1/sites", json={"name": "Sede SLA"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "Agente", "token": token}, headers=session_headers).json()
         url = f"/api/v1/agents/{agent['id']}/snapshots"
         headers = {"Authorization": f"Bearer {token}"}
         client.post(url, headers=headers, json={"internet_reachable": True, "latency_ms": 20, "devices": []})

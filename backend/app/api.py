@@ -1,24 +1,36 @@
+import csv
 import hashlib
-from datetime import datetime, timezone
+import io
+import json
+import queue
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .db import get_db
+from .db import SessionLocal, get_db
+from .realtime import broadcaster
 from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
 from .report import build_site_report_pdf
 from .anomaly import is_unusual_arrival
 from .scoring import continuity_score
 from .sla import monthly_sla
-from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
+from .models import Agent, AlertAcknowledgement, AlertEvent, AuditEvent, Device, HealthMeasurement, Network, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
     AgentResponse,
+    AlertAckResponse,
+    AlertEventResponse,
+    AuditEventResponse,
+    HistoryPoint,
+    UserUpdate,
     DashboardDevice,
     DashboardSite,
     DeviceUpdate,
@@ -36,9 +48,14 @@ from .schemas import (
     UserCreate,
     UserResponse,
 )
-from .security import hash_password, issue_token, read_token, verify_password
+from .schemas import as_utc
+from .security import hash_password, issue_token, login_throttle, read_token, verify_password
 
 router = APIRouter(prefix="/api/v1")
+STREAM_HEARTBEAT_SECONDS = 5.0
+STREAM_DEBOUNCE_SECONDS = 0.15
+ALERT_KEYS = {"unknown_devices", "critical_device", "internet_down", "unusual_arrival"}
+HISTORY_SPANS = {"24h": (timedelta(hours=24), 60), "7d": (timedelta(days=7), 360)}
 
 
 def now() -> datetime:
@@ -50,7 +67,7 @@ def current_user(authorization: str | None = Header(default=None), db: Session =
         raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión requerida"})
     claims = read_token(authorization.removeprefix("Bearer "))
     user = db.get(User, claims["sub"]) if claims else None
-    if user is None:
+    if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
     return user
 
@@ -62,30 +79,88 @@ def require_admin(user: User = Depends(current_user)) -> User:
 
 
 @router.post("/auth/login", response_model=TokenResponse)
-def login(payload: LoginIn, db: Session = Depends(get_db)) -> TokenResponse:
+def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
+    throttle_key = f"{client_host(request)}|{payload.email.lower()}"
+    if login_throttle.is_blocked(throttle_key):
+        raise HTTPException(status_code=429, detail={"code": "TOO_MANY_ATTEMPTS", "message": "Demasiados intentos. Espera 15 minutos e inténtalo de nuevo"})
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+        login_throttle.record_failure(throttle_key)
         raise HTTPException(status_code=401, detail={"code": "INVALID_CREDENTIALS", "message": "Correo o contraseña incorrectos"})
+    login_throttle.reset(throttle_key)
     token = issue_token(user_id=user.id, role=user.role, ttl_seconds=get_settings().session_ttl_seconds)
     return TokenResponse(access_token=token, role=user.role)
 
 
+def client_host(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def audit(db: Session, actor: User | None, action: str, entity_type: str, entity_id: str | None, summary: str) -> None:
+    db.add(AuditEvent(actor_email=actor.email if actor else "sistema", action=action, entity_type=entity_type, entity_id=entity_id, summary=summary))
+
+
+@router.get("/audit-events", response_model=list[AuditEventResponse])
+def list_audit_events(
+    limit: int = 200,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> list[AuditEvent]:
+    return list(db.scalars(select(AuditEvent).order_by(AuditEvent.occurred_at.desc(), AuditEvent.id.desc()).limit(min(max(limit, 1), 1000))))
+
+
+@router.get("/audit-events/export.csv")
+def audit_export_csv(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> StreamingResponse:
+    rows = [["fecha_utc", "quien", "accion", "tipo", "id_entidad", "detalle"]]
+    for event in db.scalars(select(AuditEvent).order_by(AuditEvent.occurred_at.desc(), AuditEvent.id.desc()).limit(5000)):
+        rows.append([as_utc(event.occurred_at).isoformat(), event.actor_email, event.action, event.entity_type, event.entity_id or "", event.summary])
+    return _csv_response(rows, "auditoria")
+
+
+@router.get("/users", response_model=list[UserResponse])
+def list_users(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[User]:
+    return list(db.scalars(select(User).order_by(User.email)))
+
+
 @router.post("/auth/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def create_user(payload: UserCreate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> User:
+def create_user(payload: UserCreate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> User:
     email = payload.email.lower()
     if db.scalar(select(User).where(User.email == email)) is not None:
         raise HTTPException(status_code=409, detail={"code": "EMAIL_TAKEN", "message": "Ya existe un usuario con ese correo"})
     user = User(email=email, password_hash=hash_password(payload.password), role=payload.role)
     db.add(user)
+    db.flush()
+    audit(db, actor, "user.create", "user", user.id, f"Creó usuario {email} con rol {payload.role}")
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@router.patch("/users/{user_id}", response_model=UserResponse)
+def update_user(user_id: str, payload: UserUpdate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> User:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail={"code": "USER_NOT_FOUND", "message": "Usuario no encontrado"})
+    if user.id == actor.id and (payload.is_active is False or (payload.role is not None and payload.role != "admin")):
+        raise HTTPException(status_code=409, detail={"code": "SELF_LOCKOUT", "message": "No puedes desactivarte ni quitarte el rol de administrador"})
+    if payload.role is not None and payload.role != user.role:
+        audit(db, actor, "user.role", "user", user.id, f"Cambió rol de {user.email} a {payload.role}")
+        user.role = payload.role
+    if payload.is_active is not None and payload.is_active != user.is_active:
+        verb = "Activó" if payload.is_active else "Desactivó"
+        audit(db, actor, "user.activate" if payload.is_active else "user.deactivate", "user", user.id, f"{verb} usuario {user.email}")
+        user.is_active = payload.is_active
     db.commit()
     db.refresh(user)
     return user
 
 
 @router.post("/notification-channels", response_model=NotificationChannelResponse, status_code=status.HTTP_201_CREATED)
-def create_channel(payload: NotificationChannelCreate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> NotificationChannel:
+def create_channel(payload: NotificationChannelCreate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> NotificationChannel:
     channel = NotificationChannel(kind=payload.kind, name=payload.name, target=payload.target)
     db.add(channel)
+    db.flush()
+    audit(db, actor, "channel.create", "channel", channel.id, f"Creó canal {payload.kind} “{payload.name}”")
     db.commit()
     db.refresh(channel)
     return NotificationChannelResponse.from_channel(channel)
@@ -123,9 +198,11 @@ def me(user: User = Depends(current_user)) -> User:
 
 
 @router.post("/sites", response_model=SiteResponse, status_code=status.HTTP_201_CREATED)
-def create_site(payload: SiteCreate, db: Session = Depends(get_db)) -> Site:
+def create_site(payload: SiteCreate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> Site:
     site = Site(name=payload.name, location=payload.location)
     db.add(site)
+    db.flush()
+    audit(db, actor, "site.create", "site", site.id, f"Creó sede “{payload.name}”")
     db.commit()
     db.refresh(site)
     return site
@@ -182,44 +259,60 @@ def site_sla(site_id: str, _: User = Depends(current_user), db: Session = Depend
     return monthly_sla(measurements, get_settings().sla_target_percent)
 
 
+@router.get("/sites/export.csv")
+def sites_export_csv(_: User = Depends(current_user), db: Session = Depends(get_db)) -> StreamingResponse:
+    rows = [["id", "nombre", "ubicacion", "ultima_senal_utc", "dispositivos_activos"]]
+    for site in db.scalars(select(Site).order_by(Site.name)):
+        present = sum(device.is_present for device in site.devices)
+        last_seen = as_utc(site.last_seen_at).isoformat() if site.last_seen_at else ""
+        rows.append([site.id, site.name, site.location, last_seen, present])
+    return _csv_response(rows, "sedes")
+
+
 @router.get("/sites/{site_id}", response_model=SiteResponse)
 def get_site(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> Site:
     return _get_site_or_404(db, site_id)
 
 
 @router.patch("/sites/{site_id}", response_model=SiteResponse)
-def update_site(site_id: str, payload: SiteUpdate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> Site:
+def update_site(site_id: str, payload: SiteUpdate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> Site:
     site = _get_site_or_404(db, site_id)
+    previous_name = site.name
     if payload.name is not None:
         site.name = payload.name
     if payload.location is not None:
         site.location = payload.location
+    audit(db, actor, "site.update", "site", site.id, f"Editó sede “{previous_name}” → “{site.name}”")
     db.commit()
     db.refresh(site)
     return site
 
 
 @router.delete("/sites/{site_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_site(site_id: str, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> Response:
+def delete_site(site_id: str, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> Response:
     site = _get_site_or_404(db, site_id)
+    audit(db, actor, "site.delete", "site", site.id, f"Eliminó sede “{site.name}”")
     db.delete(site)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/agents", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)
-def create_agent(payload: AgentCreate, db: Session = Depends(get_db)) -> Agent:
-    if db.get(Site, payload.site_id) is None:
+def create_agent(payload: AgentCreate, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> Agent:
+    site = db.get(Site, payload.site_id)
+    if site is None:
         raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
     agent = Agent(site_id=payload.site_id, name=payload.name, token=payload.token)
     db.add(agent)
+    db.flush()
+    audit(db, actor, "agent.create", "agent", agent.id, f"Creó agente “{payload.name}” en sede “{site.name}”")
     db.commit()
     db.refresh(agent)
     return agent
 
 
 @router.patch("/sites/{site_id}/devices/{mac_address}", response_model=DashboardDevice)
-def update_device(site_id: str, mac_address: str, payload: DeviceUpdate, db: Session = Depends(get_db)) -> Device:
+def update_device(site_id: str, mac_address: str, payload: DeviceUpdate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> Device:
     normalized_mac = mac_address.replace("-", ":").lower()
     device = db.scalar(select(Device).where(Device.site_id == site_id, Device.mac_address == normalized_mac))
     if device is None:
@@ -249,32 +342,34 @@ def ingest_snapshot(
     captured_at = payload.captured_at
     if captured_at.tzinfo is None:
         captured_at = captured_at.replace(tzinfo=timezone.utc)
+    site_id = _resolve_network_site(db, agent, payload)
     devices = payload.unique_devices()
-    existing = {device.mac_address: device for device in db.scalars(select(Device).where(Device.site_id == agent.site_id))}
+    existing = {device.mac_address: device for device in db.scalars(select(Device).where(Device.site_id == site_id))}
     incoming = {item.mac_address for item in devices}
     for device in existing.values():
         if device.is_present and device.mac_address not in incoming:
-            db.add(PresenceEvent(site_id=agent.site_id, mac_address=device.mac_address, event_type="disconnected", occurred_at=captured_at))
+            db.add(PresenceEvent(site_id=site_id, mac_address=device.mac_address, event_type="disconnected", occurred_at=captured_at))
         device.is_present = False
     for item in devices:
         device = existing.get(item.mac_address)
         if device is None:
-            device = Device(site_id=agent.site_id, mac_address=item.mac_address)
+            device = Device(site_id=site_id, mac_address=item.mac_address)
             db.add(device)
-            db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
+            db.add(PresenceEvent(site_id=site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
         elif not device.is_present:
-            db.add(PresenceEvent(site_id=agent.site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
+            db.add(PresenceEvent(site_id=site_id, mac_address=item.mac_address, event_type="connected", occurred_at=captured_at))
         classification = classify_device(item.mac_address, item.ip_address, item.hostname)
         device.ip_address = item.ip_address
-        device.hostname = item.hostname
         device.manufacturer = item.manufacturer or classification.manufacturer
         device.device_type = classification.device_type
         device.randomized_mac = classification.randomized_mac
+        if item.hostname:
+            device.hostname = item.hostname
         if item.category != "unknown" or device.category is None:
             device.category = item.category
         device.is_present = True
         device.last_seen_at = captured_at
-    site = db.get(Site, agent.site_id)
+    site = db.get(Site, site_id)
     previous = _site_alert_state(db, site)
     site.last_seen_at = captured_at
     site.internet_reachable = payload.internet_reachable
@@ -282,12 +377,36 @@ def ingest_snapshot(
     if payload.download_mbps is not None:
         site.download_mbps = payload.download_mbps
     if payload.internet_reachable is not None:
-        db.add(HealthMeasurement(site_id=agent.site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
+        db.add(HealthMeasurement(site_id=site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
     db.commit()
     current = _site_alert_state(db, site)
     for transition, alert in compute_transitions(previous, current):
-        dispatch_alert(db, site.name, transition, alert)
+        dispatch_alert(db, site.name, transition, alert, site.id)
+    db.commit()
     return SnapshotResponse(received_devices=len(devices), processed_at=now())
+
+
+def _resolve_network_site(db: Session, agent: Agent, payload: SnapshotIn) -> str:
+    if not payload.network_fingerprint:
+        return agent.site_id
+    fingerprint = payload.network_fingerprint.lower()
+    network = db.scalar(select(Network).where(Network.fingerprint == fingerprint))
+    if network is not None:
+        if payload.gateway_ip:
+            network.gateway_ip = payload.gateway_ip
+        return network.site_id
+    origin = db.get(Site, agent.site_id)
+    if origin is not None and not db.scalar(select(Network).where(Network.site_id == origin.id)):
+        site_id = origin.id
+    else:
+        label = payload.gateway_ip or fingerprint
+        site = Site(name=f"Red {label}", location="Detectada automáticamente")
+        db.add(site)
+        db.flush()
+        audit(db, actor=None, action="network.detected", entity_type="site", entity_id=site.id, summary=f"Red nueva detectada por gateway {fingerprint}")
+        site_id = site.id
+    db.add(Network(fingerprint=fingerprint, site_id=site_id, gateway_ip=payload.gateway_ip))
+    return site_id
 
 
 def _site_alert_state(db: Session, site: Site) -> dict:
@@ -325,6 +444,139 @@ def _has_unusual_arrival(db: Session, site: Site, devices: list[Device]) -> bool
 
 
 
+
+
+@router.get("/alerts", response_model=list[AlertEventResponse])
+def list_alerts(
+    limit: int = 200,
+    site_id: str | None = None,
+    _: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[AlertEvent]:
+    query = select(AlertEvent).order_by(AlertEvent.occurred_at.desc(), AlertEvent.id.desc()).limit(min(max(limit, 1), 1000))
+    if site_id is not None:
+        query = query.where(AlertEvent.site_id == site_id)
+    return list(db.scalars(query))
+
+
+@router.post("/sites/{site_id}/alerts/{alert}/ack", response_model=AlertAckResponse)
+def acknowledge_alert(site_id: str, alert: str, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> AlertAcknowledgement:
+    site = _get_site_or_404(db, site_id)
+    if alert not in ALERT_KEYS:
+        raise HTTPException(status_code=404, detail={"code": "ALERT_NOT_FOUND", "message": "Alerta desconocida"})
+    ack = db.scalar(select(AlertAcknowledgement).where(AlertAcknowledgement.site_id == site_id, AlertAcknowledgement.alert == alert))
+    if ack is None:
+        ack = AlertAcknowledgement(site_id=site_id, alert=alert, acknowledged_by=actor.email)
+        db.add(ack)
+        audit(db, actor, "alert.acknowledge", "site", site.id, f"Reconoció alerta “{alert}” en sede “{site.name}”")
+    else:
+        ack.acknowledged_by = actor.email
+        ack.acknowledged_at = now()
+    db.commit()
+    db.refresh(ack)
+    return ack
+
+
+@router.delete("/sites/{site_id}/alerts/{alert}/ack", status_code=status.HTTP_204_NO_CONTENT)
+def clear_alert_ack(site_id: str, alert: str, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> Response:
+    site = _get_site_or_404(db, site_id)
+    ack = db.scalar(select(AlertAcknowledgement).where(AlertAcknowledgement.site_id == site_id, AlertAcknowledgement.alert == alert))
+    if ack is not None:
+        db.delete(ack)
+        audit(db, actor, "alert.reopen", "site", site.id, f"Quitó reconocimiento de “{alert}” en sede “{site.name}”")
+        db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/sites/{site_id}/history", response_model=list[HistoryPoint])
+def site_history(site_id: str, range: str = "24h", _: User = Depends(current_user), db: Session = Depends(get_db)) -> list[dict]:
+    _get_site_or_404(db, site_id)
+    if range not in HISTORY_SPANS:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_RANGE", "message": "El rango debe ser 24h o 7d"})
+    span, bucket_minutes = HISTORY_SPANS[range]
+    since = now() - span
+    measurements = db.scalars(select(HealthMeasurement).where(HealthMeasurement.site_id == site_id, HealthMeasurement.measured_at >= since))
+    buckets: dict[datetime, list[HealthMeasurement]] = {}
+    for measurement in measurements:
+        measured_at = as_utc(measurement.measured_at)
+        minutes_since_epoch = int(measured_at.timestamp() // 60)
+        key = datetime.fromtimestamp((minutes_since_epoch // bucket_minutes) * bucket_minutes * 60, tz=timezone.utc)
+        buckets.setdefault(key, []).append(measurement)
+    points = []
+    for key in sorted(buckets):
+        group = buckets[key]
+        latencies = [m.latency_ms for m in group if m.latency_ms is not None]
+        points.append(
+            {
+                "bucket": key,
+                "availability_percent": round(sum(m.internet_reachable for m in group) / len(group) * 100, 1),
+                "average_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+                "samples": len(group),
+            }
+        )
+    return points
+
+
+@router.get("/sites/{site_id}/export.csv")
+def site_export_csv(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> StreamingResponse:
+    site = _get_site_or_404(db, site_id)
+    rows = [["mac", "ip", "hostname", "fabricante", "tipo", "categoria", "presente", "ultima_vez"]]
+    for device in db.scalars(select(Device).where(Device.site_id == site.id).order_by(Device.mac_address)):
+        rows.append([device.mac_address, device.ip_address or "", device.hostname or "", device.manufacturer or "", device.device_type, device.category, "si" if device.is_present else "no", as_utc(device.last_seen_at).isoformat()])
+    return _csv_response(rows, f"equipos-{site.name}")
+
+
+def _csv_response(rows: list[list], base_name: str) -> StreamingResponse:
+    buffer = io.StringIO()
+    csv.writer(buffer).writerows(rows)
+    slug = base_name.lower().replace(" ", "-")
+    filename = f"{slug}-{now().strftime('%Y%m%d-%H%M')}.csv"
+    return StreamingResponse(
+        iter(["\ufeff" + buffer.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/alerts/export.csv")
+def alerts_export_csv(_: User = Depends(current_user), db: Session = Depends(get_db)) -> StreamingResponse:
+    rows = [["fecha_utc", "sede", "evento", "alerta"]]
+    for event in db.scalars(select(AlertEvent).order_by(AlertEvent.occurred_at.desc()).limit(5000)):
+        rows.append([as_utc(event.occurred_at).isoformat(), event.site_name, event.transition, event.alert])
+    return _csv_response(rows, "alertas")
+
+
+@router.get("/stream")
+def live_dashboard(token: str, db: Session = Depends(get_db)) -> StreamingResponse:
+    claims = read_token(token)
+    user = db.get(User, claims["sub"]) if claims else None
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
+    return StreamingResponse(
+        _dashboard_events(user.id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _dashboard_events(user_id: str):
+    subscription = broadcaster.subscribe()
+    try:
+        while True:
+            try:
+                subscription.get(timeout=STREAM_HEARTBEAT_SECONDS)
+                time.sleep(STREAM_DEBOUNCE_SECONDS)
+                broadcaster.drain(subscription)
+            except queue.Empty:
+                pass
+            with SessionLocal() as db:
+                user = db.get(User, user_id)
+                if user is None or not user.is_active:
+                    return
+                sites = [item.model_dump(mode="json") for item in dashboard(user, db)]
+            yield f"event: dashboard\ndata: {json.dumps(sites)}\n\n"
+    finally:
+        broadcaster.unsubscribe(subscription)
 
 
 @router.get("/sites/{site_id}/presence", response_model=list[PresenceEventResponse])
@@ -373,6 +625,7 @@ def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) ->
                         incidents=sum(measurement.internet_reachable is False for measurement in measurements),
                     ),
                     alerts=_site_alert_state(db, site)["alerts"],
+                    acknowledged_alerts=sorted(ack.alert for ack in db.scalars(select(AlertAcknowledgement).where(AlertAcknowledgement.site_id == site.id))),
                     recent_events=[PresenceEventResponse.model_validate(event) for event in db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site.id).order_by(PresenceEvent.occurred_at.desc()).limit(5))],
                     health_history=[HealthMeasurementResponse.model_validate(measurement) for measurement in measurements],
                     availability_percent=round(sum(measurement.internet_reachable for measurement in measurements) / max(1, len(measurements)) * 100, 1),

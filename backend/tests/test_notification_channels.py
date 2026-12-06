@@ -31,9 +31,9 @@ def test_state_change_dispatches_to_enabled_channels(session_headers, monkeypatc
             json={"kind": "webhook", "name": "Ops", "target": "https://example.com/hook"},
             headers=session_headers,
         )
-        site = client.post("/api/v1/sites", json={"name": f"Sede Notif {uuid4()}"}).json()
+        site = client.post("/api/v1/sites", json={"name": f"Sede Notif {uuid4()}"}, headers=session_headers).json()
         token = f"token-{uuid4()}"
-        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}).json()
+        agent = client.post("/api/v1/agents", json={"site_id": site["id"], "name": "A", "token": token}, headers=session_headers).json()
         client.post(
             f"/api/v1/agents/{agent['id']}/snapshots",
             headers={"Authorization": f"Bearer {token}"},

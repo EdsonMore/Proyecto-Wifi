@@ -1,6 +1,7 @@
 from collections.abc import Generator
+from pathlib import Path
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import get_settings
@@ -16,25 +17,20 @@ engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
 def ensure_schema(database_engine=engine) -> None:
-    Base.metadata.create_all(bind=database_engine)
-    if database_engine.dialect.name != "sqlite":
-        return
-    columns = {column["name"] for column in inspect(database_engine).get_columns("sites")}
-    with database_engine.begin() as connection:
-        if "internet_reachable" not in columns:
-            connection.execute(text("ALTER TABLE sites ADD COLUMN internet_reachable BOOLEAN"))
-        if "latency_ms" not in columns:
-            connection.execute(text("ALTER TABLE sites ADD COLUMN latency_ms FLOAT"))
-        if "is_silent" not in columns:
-            connection.execute(text("ALTER TABLE sites ADD COLUMN is_silent BOOLEAN DEFAULT 0"))
-        if "download_mbps" not in columns:
-            connection.execute(text("ALTER TABLE sites ADD COLUMN download_mbps FLOAT"))
-        device_columns = {column["name"] for column in inspect(database_engine).get_columns("devices")}
-        if "device_type" not in device_columns:
-            connection.execute(text("ALTER TABLE devices ADD COLUMN device_type VARCHAR(30) DEFAULT 'unknown'"))
-        if "randomized_mac" not in device_columns:
-            connection.execute(text("ALTER TABLE devices ADD COLUMN randomized_mac BOOLEAN DEFAULT 0"))
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config(str(BACKEND_DIR / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
+    config.attributes["connection"] = database_engine.connect()
+    try:
+        command.upgrade(config, "head")
+    finally:
+        config.attributes["connection"].close()
 
 
 def get_db() -> Generator[Session, None, None]:
