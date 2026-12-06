@@ -89,6 +89,7 @@ class Device(Base):
     hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
     manufacturer: Mapped[str | None] = mapped_column(String(120), nullable=True)
     device_type: Mapped[str] = mapped_column(String(30), default="unknown")
+    randomized_mac: Mapped[bool] = mapped_column(Boolean, default=False)
     category: Mapped[str] = mapped_column(String(30), default="unknown")
     is_present: Mapped[bool] = mapped_column(Boolean, default=True)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

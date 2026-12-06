@@ -1,0 +1,29 @@
+﻿# Prefijo OUI (6 hex),Fabricante
+# Ampliable: agrega filas con el mismo formato. Se carga al arrancar.
+00155D,Microsoft (Hyper-V)
+001A11,Google
+005056,VMware
+0050C2,Microsoft
+000C29,VMware
+080027,VirtualBox
+B827EB,Raspberry Pi
+DCA632,Raspberry Pi
+3C22FB,Apple
+F01898,Apple
+ACBC32,Apple
+28CFE9,Apple
+001B63,Apple
+00E04C,Realtek
+B0BE76,TP-Link
+50C7BF,TP-Link
+ECD86B,TP-Link
+001D0F,TP-Link
+44D9E7,Ubiquiti
+DC9FDB,Ubiquiti
+140B3C,Samsung
+148274,Samsung
+300749,Samsung
+A4CF12,Espressif (IoT)
+240AC4,Espressif (IoT)
+24B2B9,Tuya / IoT
+F8B132,Fabricante no identificado

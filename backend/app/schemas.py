@@ -166,6 +166,7 @@ class DashboardDevice(UtcModel):
     hostname: str | None
     manufacturer: str | None
     device_type: str
+    randomized_mac: bool
     category: str
     is_present: bool
     last_seen_at: datetime

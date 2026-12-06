@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 
+from .oui import is_randomized_mac, load_default_table, lookup_vendor
+
 GATEWAY_IPS_SUFFIX = (".1",)
+_OUI_TABLE = load_default_table()
 
 OUI_VENDORS: dict[str, str] = {
     "00:15:5d": "Microsoft (Hyper-V)",
@@ -59,11 +62,13 @@ VENDOR_TYPE_HINTS: dict[str, str] = {
 class DeviceClassification:
     manufacturer: str | None
     device_type: str
+    randomized_mac: bool = False
 
 
 def classify_device(mac_address: str, ip_address: str | None, hostname: str | None) -> DeviceClassification:
     prefix = mac_address[:8].lower()
-    manufacturer = OUI_VENDORS.get(prefix)
+    randomized = is_randomized_mac(mac_address)
+    manufacturer = lookup_vendor(mac_address, _OUI_TABLE) or (None if randomized else OUI_VENDORS.get(prefix))
     device_type = VENDOR_TYPE_HINTS.get(manufacturer or "", "unknown")
     if ip_address and ip_address.endswith(GATEWAY_IPS_SUFFIX):
         device_type = "router"
@@ -74,4 +79,4 @@ def classify_device(mac_address: str, ip_address: str | None, hostname: str | No
         device_type = "phone"
     elif any(token in name for token in ("laptop", "desktop", "pc", "macbook", "win")):
         device_type = "computer"
-    return DeviceClassification(manufacturer=manufacturer, device_type=device_type)
+    return DeviceClassification(manufacturer=manufacturer, device_type=device_type, randomized_mac=randomized)

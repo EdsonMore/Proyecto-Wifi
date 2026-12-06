@@ -33,6 +33,8 @@ def ensure_schema(database_engine=engine) -> None:
         device_columns = {column["name"] for column in inspect(database_engine).get_columns("devices")}
         if "device_type" not in device_columns:
             connection.execute(text("ALTER TABLE devices ADD COLUMN device_type VARCHAR(30) DEFAULT 'unknown'"))
+        if "randomized_mac" not in device_columns:
+            connection.execute(text("ALTER TABLE devices ADD COLUMN randomized_mac BOOLEAN DEFAULT 0"))
 
 
 def get_db() -> Generator[Session, None, None]:

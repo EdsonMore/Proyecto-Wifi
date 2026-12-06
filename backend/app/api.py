@@ -238,6 +238,7 @@ def ingest_snapshot(
         device.hostname = item.hostname
         device.manufacturer = item.manufacturer or classification.manufacturer
         device.device_type = classification.device_type
+        device.randomized_mac = classification.randomized_mac
         if item.category != "unknown" or device.category is None:
             device.category = item.category
         device.is_present = True
