@@ -8,9 +8,12 @@ type Device = {
   hostname: string | null;
   manufacturer: string | null;
   device_type: string;
+  randomized_mac: boolean;
   category: string;
   is_present: boolean;
 };
+type SlaMonth = { month: string; samples: number; availability_percent: number; target_percent: number; compliant: boolean };
+type Me = { id: string; email: string; role: 'admin' | 'viewer' };
 type PresenceEvent = { id: number; mac_address: string; event_type: string; occurred_at: string };
 type Site = {
   id: string;
@@ -24,6 +27,7 @@ type Site = {
   internet_status: 'healthy' | 'down' | 'unknown';
   latency_ms: number | null;
   download_mbps: number | null;
+  continuity_score: number;
   availability_percent: number;
   average_latency_ms: number | null;
   alerts: string[];
@@ -50,6 +54,7 @@ const ALERT_LABELS: Record<string, string> = {
   unknown_devices: 'Equipo desconocido conectado',
   critical_device: 'Equipo crítico presente',
   internet_down: 'Internet sin conexión',
+  unusual_arrival: 'Equipo nuevo a una hora inusual',
 };
 const DEVICE_TYPE_LABELS: Record<string, string> = {
   router: 'Router / Gateway',
@@ -90,6 +95,35 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showChannels, setShowChannels] = useState(false);
+  const [me, setMe] = useState<Me | null>(null);
+  const [editing, setEditing] = useState<Site | null>(null);
+  const isAdmin = me?.role === 'admin';
+
+  useEffect(() => {
+    if (!authenticated) return;
+    request<Me>('/api/v1/auth/me').then(setMe).catch(() => setMe(null));
+  }, [authenticated]);
+
+  const deleteSite = async (site: Site) => {
+    if (!window.confirm(`¿Eliminar la sede “${site.name}”? Se borran su agente, equipos e historial.`)) return;
+    try {
+      await request(`/api/v1/sites/${site.id}`, { method: 'DELETE' });
+      setSelectedId(null);
+      await loadDashboard();
+    } catch (reason) {
+      setError((reason as Error).message);
+    }
+  };
+
+  const saveSite = async (site: Site, name: string, location: string) => {
+    try {
+      await request(`/api/v1/sites/${site.id}`, { method: 'PATCH', body: JSON.stringify({ name, location }) });
+      setEditing(null);
+      await loadDashboard();
+    } catch (reason) {
+      setError((reason as Error).message);
+    }
+  };
   const [setup, setSetup] = useState<{ site: Site; agent: Agent } | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -248,8 +282,11 @@ export default function App() {
             {selected && (
               <SiteDetail
                 site={selected}
+                isAdmin={Boolean(isAdmin)}
                 onCategoryChange={updateDevice}
                 onReport={() => downloadReport(selected.id, selected.name).catch((reason: Error) => setError(reason.message))}
+                onEdit={() => setEditing(selected)}
+                onDelete={() => void deleteSite(selected)}
               />
             )}
           </div>
@@ -268,6 +305,8 @@ export default function App() {
         )}
 
         {showChannels && <ChannelsDialog onClose={() => setShowChannels(false)} onError={setError} />}
+
+        {editing && <EditSiteDialog site={editing} onClose={() => setEditing(null)} onSave={(name, location) => void saveSite(editing, name, location)} />}
       </main>
     </div>
   );
@@ -282,15 +321,28 @@ function Metric({ label, value, tone }: { label: string; value: number; tone?: '
   );
 }
 
+function scoreTone(score: number) {
+  if (score >= 85) return 'ok';
+  if (score >= 60) return 'warning';
+  return 'critical';
+}
+
 function SiteDetail({
   site,
+  isAdmin,
   onCategoryChange,
   onReport,
+  onEdit,
+  onDelete,
 }: {
   site: Site;
+  isAdmin: boolean;
   onCategoryChange: (siteId: string, device: Device, category: string) => void;
   onReport: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
 }) {
+  const [tab, setTab] = useState<'summary' | 'map' | 'sla'>('summary');
   const health = siteHealth(site);
   const activeDevices = site.devices.filter((device) => device.is_present);
   const statusLine =
@@ -311,10 +363,32 @@ function SiteDetail({
         </div>
         <div className="detail-actions">
           <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
-          <button className="btn ghost" onClick={onReport}>Descargar informe PDF</button>
+          <button className="btn ghost" onClick={onReport}>Informe PDF</button>
+          {isAdmin && <button className="btn ghost" onClick={onEdit}>Editar</button>}
+          {isAdmin && <button className="btn danger-ghost" onClick={onDelete}>Eliminar</button>}
         </div>
       </header>
 
+      <div className="score-row">
+        <div className={`score ${scoreTone(site.continuity_score)}`} aria-label={`Puntaje de continuidad ${site.continuity_score} de 100`}>
+          <strong>{site.continuity_score}</strong>
+          <span>/ 100</span>
+        </div>
+        <div>
+          <h3>Puntaje de continuidad</h3>
+          <p className="muted">Combina disponibilidad, latencia, velocidad e incidentes recientes.</p>
+        </div>
+      </div>
+
+      <nav className="tabs" aria-label="Vistas de la sede">
+        <button className={tab === 'summary' ? 'tab active' : 'tab'} onClick={() => setTab('summary')}>Resumen</button>
+        <button className={tab === 'map' ? 'tab active' : 'tab'} onClick={() => setTab('map')}>Mapa de red</button>
+        <button className={tab === 'sla' ? 'tab active' : 'tab'} onClick={() => setTab('sla')}>SLA mensual</button>
+      </nav>
+
+      {tab === 'map' && <NetworkMap site={site} />}
+      {tab === 'sla' && <SlaPanel siteId={site.id} />}
+      {tab === 'summary' && <>
       {site.alerts.length > 0 && (
         <ul className="alert-list" aria-label="Alertas activas">
           {site.alerts.map((alert) => <li key={alert}>{ALERT_LABELS[alert] ?? alert}</li>)}
@@ -385,7 +459,113 @@ function SiteDetail({
           )}
         </div>
       </div>
+      </>}
     </section>
+  );
+}
+
+function NetworkMap({ site }: { site: Site }) {
+  const present = site.devices.filter((device) => device.is_present);
+  const radius = 150;
+  const center = 200;
+  const gatewayIndex = present.findIndex((device) => device.device_type === 'router');
+  const gateway = gatewayIndex >= 0 ? present[gatewayIndex] : null;
+  const others = present.filter((_, index) => index !== gatewayIndex);
+  const nodeTone = (device: Device) => (device.category === 'critical' ? 'critical' : device.category === 'unknown' ? 'warning' : 'ok');
+
+  return (
+    <div className="network-map" aria-label="Mapa de red de la sede">
+      <svg viewBox="0 0 400 400" role="img" aria-label={`${present.length} equipos activos`}>
+        {others.map((device, index) => {
+          const angle = (index / Math.max(others.length, 1)) * Math.PI * 2 - Math.PI / 2;
+          const x = center + radius * Math.cos(angle);
+          const y = center + radius * Math.sin(angle);
+          return <line key={`line-${device.mac_address}`} x1={center} y1={center} x2={x} y2={y} className="map-link" />;
+        })}
+        <circle cx={center} cy={center} r={34} className={`map-node gateway ${site.internet_status === 'down' ? 'critical' : 'ok'}`} />
+        <text x={center} y={center + 4} textAnchor="middle" className="map-label">{gateway ? 'Gateway' : 'Sede'}</text>
+        {others.map((device, index) => {
+          const angle = (index / Math.max(others.length, 1)) * Math.PI * 2 - Math.PI / 2;
+          const x = center + radius * Math.cos(angle);
+          const y = center + radius * Math.sin(angle);
+          return (
+            <g key={device.mac_address}>
+              <circle cx={x} cy={y} r={20} className={`map-node ${nodeTone(device)}`} />
+              <text x={x} y={y + 36} textAnchor="middle" className="map-caption">{(device.hostname || device.manufacturer || DEVICE_TYPE_LABELS[device.device_type] || 'Equipo').slice(0, 14)}</text>
+            </g>
+          );
+        })}
+      </svg>
+      <ul className="map-legend" aria-label="Leyenda">
+        <li><span className="legend-dot ok" /> Normal</li>
+        <li><span className="legend-dot warning" /> Desconocido</li>
+        <li><span className="legend-dot critical" /> Crítico o Internet caído</li>
+        <li><span className="legend-dot" /> {gateway ? `Gateway detectado (${gateway.ip_address ?? '—'})` : 'Sin gateway identificado'}</li>
+      </ul>
+    </div>
+  );
+}
+
+function SlaPanel({ siteId }: { siteId: string }) {
+  const [months, setMonths] = useState<SlaMonth[] | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    request<SlaMonth[]>(`/api/v1/sites/${siteId}/sla`)
+      .then(setMonths)
+      .catch((reason: Error) => setError(reason.message));
+  }, [siteId]);
+
+  if (error) return <p className="form-error" role="alert">{error}</p>;
+  if (!months) return <div className="skeleton" aria-label="Cargando SLA" />;
+  if (months.length === 0) return <p className="muted">Aún no hay historial suficiente para calcular el SLA.</p>;
+
+  return (
+    <table className="sla-table">
+      <thead>
+        <tr>
+          <th scope="col">Mes</th>
+          <th scope="col">Disponibilidad</th>
+          <th scope="col">Objetivo</th>
+          <th scope="col">Cumplimiento</th>
+        </tr>
+      </thead>
+      <tbody>
+        {months.map((item) => (
+          <tr key={item.month}>
+            <td>{item.month}</td>
+            <td>{item.availability_percent}%</td>
+            <td>{item.target_percent}%</td>
+            <td><span className={`badge ${item.compliant ? 'ok' : 'critical'}`}>{item.compliant ? 'Cumple' : 'Incumple'}</span></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function EditSiteDialog({ site, onClose, onSave }: { site: Site; onClose: () => void; onSave: (name: string, location: string) => void }) {
+  const [name, setName] = useState(site.name);
+  const [location, setLocation] = useState(site.location);
+  return (
+    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title" onSubmit={(event) => { event.preventDefault(); onSave(name, location); }}>
+        <h2 id="edit-title">Editar sede</h2>
+        <p className="muted">Cambia el nombre o la ubicación. Los datos de telemetría se conservan.</p>
+        <label>
+          Nombre
+          <input value={name} onChange={(event) => setName(event.target.value)} required autoFocus />
+        </label>
+        <label>
+          Ubicación
+          <input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="Ej. Piura" />
+        </label>
+        <div className="dialog-actions">
+          <button type="button" className="btn ghost" onClick={onClose}>Cancelar</button>
+          <button type="submit" className="btn primary" disabled={!name.trim()}>Guardar</button>
+        </div>
+      </form>
+    </div>
   );
 }
 
