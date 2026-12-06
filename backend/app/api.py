@@ -23,6 +23,7 @@ from .schemas import (
     NotificationChannelResponse,
     SiteCreate,
     SiteResponse,
+    SiteUpdate,
     SnapshotIn,
     PresenceEventResponse,
     SnapshotResponse,
@@ -123,6 +124,43 @@ def create_site(payload: SiteCreate, db: Session = Depends(get_db)) -> Site:
     db.commit()
     db.refresh(site)
     return site
+
+
+@router.get("/sites", response_model=list[SiteResponse])
+def list_sites(_: User = Depends(current_user), db: Session = Depends(get_db)) -> list[Site]:
+    return list(db.scalars(select(Site).order_by(Site.name)))
+
+
+def _get_site_or_404(db: Session, site_id: str) -> Site:
+    site = db.get(Site, site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
+    return site
+
+
+@router.get("/sites/{site_id}", response_model=SiteResponse)
+def get_site(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> Site:
+    return _get_site_or_404(db, site_id)
+
+
+@router.patch("/sites/{site_id}", response_model=SiteResponse)
+def update_site(site_id: str, payload: SiteUpdate, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> Site:
+    site = _get_site_or_404(db, site_id)
+    if payload.name is not None:
+        site.name = payload.name
+    if payload.location is not None:
+        site.location = payload.location
+    db.commit()
+    db.refresh(site)
+    return site
+
+
+@router.delete("/sites/{site_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_site(site_id: str, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> Response:
+    site = _get_site_or_404(db, site_id)
+    db.delete(site)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/agents", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)

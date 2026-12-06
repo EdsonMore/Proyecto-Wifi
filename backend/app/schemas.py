@@ -20,6 +20,12 @@ class SiteCreate(BaseModel):
     location: Annotated[str, Field(max_length=200)] = ""
 
 
+class SiteUpdate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
+    location: Annotated[str, Field(max_length=200)] | None = None
+
+
 class SiteResponse(SiteCreate):
     model_config = ConfigDict(from_attributes=True)
     id: str
