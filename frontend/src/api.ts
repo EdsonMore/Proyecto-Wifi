@@ -1,0 +1,52 @@
+export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
+
+const TOKEN_KEY = 'continuidad.session';
+
+export function getSession(): string | null {
+  return sessionStorage.getItem(TOKEN_KEY);
+}
+
+export function setSession(token: string | null) {
+  if (token) sessionStorage.setItem(TOKEN_KEY, token);
+  else sessionStorage.removeItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function request<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = getSession();
+  const response = await fetch(`${API}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers ?? {}),
+    },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new ApiError(body?.detail?.message ?? 'No se pudo completar la operación', response.status);
+  }
+  return response.json() as Promise<T>;
+}
+
+export async function downloadReport(siteId: string, siteName: string) {
+  const token = getSession();
+  const response = await fetch(`${API}/api/v1/sites/${siteId}/report.pdf`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new ApiError('No se pudo generar el informe', response.status);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `informe-${siteName.toLowerCase().replace(/\s+/g, '-')}.pdf`;
+  link.click();
+  URL.revokeObjectURL(url);
+}

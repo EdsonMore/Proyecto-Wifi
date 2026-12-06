@@ -1,6 +1,16 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { ApiError, downloadReport, request, setSession } from './api';
+import Login from './Login';
 
-type Device = { mac_address: string; ip_address: string | null; hostname: string | null; manufacturer: string | null; category: string; is_present: boolean };
+type Device = {
+  mac_address: string;
+  ip_address: string | null;
+  hostname: string | null;
+  manufacturer: string | null;
+  device_type: string;
+  category: string;
+  is_present: boolean;
+};
 type PresenceEvent = { id: number; mac_address: string; event_type: string; occurred_at: string };
 type Site = {
   id: string;
@@ -11,8 +21,9 @@ type Site = {
   present_device_count: number;
   unknown_device_count: number;
   last_seen_at: string | null;
-  internet_status: 'healthy' | 'down' | 'unknown' | string;
+  internet_status: 'healthy' | 'down' | 'unknown';
   latency_ms: number | null;
+  download_mbps: number | null;
   availability_percent: number;
   average_latency_ms: number | null;
   alerts: string[];
@@ -20,8 +31,8 @@ type Site = {
   devices: Device[];
 };
 type Agent = { id: string; site_id: string; name: string; token: string };
+type Channel = { id: string; kind: string; name: string; enabled: boolean; target_hint: string };
 
-const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 const REFRESH_MS = 10000;
 const CATEGORIES = [
   { value: 'unknown', label: 'Desconocido' },
@@ -29,23 +40,36 @@ const CATEGORIES = [
   { value: 'critical', label: 'Crítico' },
   { value: 'guest', label: 'Invitado' },
 ] as const;
+const CHANNEL_KINDS = [
+  { value: 'webhook', label: 'Webhook', hint: 'URL que recibirá un POST JSON con el texto de la alerta' },
+  { value: 'telegram', label: 'Telegram', hint: 'Formato: TOKEN_DEL_BOT|CHAT_ID' },
+  { value: 'email', label: 'Correo', hint: 'Formato: host|puerto|usuario|clave|remitente|destino1,destino2' },
+  { value: 'whatsapp', label: 'WhatsApp', hint: 'Formato: PHONE_NUMBER_ID|ACCESS_TOKEN|NUMERO_DESTINO' },
+] as const;
 const ALERT_LABELS: Record<string, string> = {
   unknown_devices: 'Equipo desconocido conectado',
   critical_device: 'Equipo crítico presente',
   internet_down: 'Internet sin conexión',
 };
+const DEVICE_TYPE_LABELS: Record<string, string> = {
+  router: 'Router / Gateway',
+  computer: 'Computadora',
+  phone: 'Teléfono',
+  iot: 'Dispositivo IoT',
+  printer: 'Impresora',
+  virtual: 'Máquina virtual',
+  unknown: 'Desconocido',
+};
 
-async function request<T = unknown>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, { headers: { 'Content-Type': 'application/json' }, ...options });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.detail?.message ?? 'No se pudo completar la operación');
-  }
-  return response.json() as Promise<T>;
+const dateTime = new Intl.DateTimeFormat('es-PE', { dateStyle: 'medium', timeStyle: 'medium' });
+const timeOnly = new Intl.DateTimeFormat('es-PE', { timeStyle: 'medium' });
+
+function formatDateTime(value: string | null) {
+  return value ? dateTime.format(new Date(value)) : 'Sin datos';
 }
 
-function formatTime(value: string | null) {
-  return value ? new Date(value).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'Sin datos';
+function formatTime(value: string) {
+  return timeOnly.format(new Date(value));
 }
 
 function siteHealth(site: Site): 'critical' | 'warning' | 'ok' | 'offline' {
@@ -58,14 +82,22 @@ function siteHealth(site: Site): 'critical' | 'warning' | 'ok' | 'offline' {
 const HEALTH_LABEL = { ok: 'Operativa', warning: 'Atención', critical: 'Crítica', offline: 'Sin señal' } as const;
 
 export default function App() {
+  const [authenticated, setAuthenticated] = useState(() => Boolean(sessionStorage.getItem('continuidad.session')));
   const [sites, setSites] = useState<Site[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [showChannels, setShowChannels] = useState(false);
   const [setup, setSetup] = useState<{ site: Site; agent: Agent } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const logout = () => {
+    setSession(null);
+    setAuthenticated(false);
+    setSites([]);
+  };
 
   const loadDashboard = () =>
     request<Site[]>('/api/v1/dashboard')
@@ -74,14 +106,18 @@ export default function App() {
         setError('');
         setLastSync(new Date());
       })
-      .catch((reason: Error) => setError(reason.message))
+      .catch((reason: ApiError) => {
+        if (reason.status === 401) logout();
+        else setError(reason.message);
+      })
       .finally(() => setLoading(false));
 
   useEffect(() => {
+    if (!authenticated) return;
     void loadDashboard();
     const timer = window.setInterval(() => void loadDashboard(), REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [authenticated]);
 
   const selected = useMemo(() => sites.find((site) => site.id === selectedId) ?? sites[0] ?? null, [sites, selectedId]);
 
@@ -95,6 +131,10 @@ export default function App() {
     [sites],
   );
 
+  if (!authenticated) {
+    return <Login onSuccess={() => { setAuthenticated(true); setLoading(true); }} />;
+  }
+
   const updateDevice = async (siteId: string, device: Device, category: string) => {
     try {
       await request(`/api/v1/sites/${siteId}/devices/${device.mac_address}`, { method: 'PATCH', body: JSON.stringify({ category }) });
@@ -105,7 +145,7 @@ export default function App() {
   };
 
   const copyCommand = async (agent: Agent) => {
-    await navigator.clipboard.writeText(`python agent\\main.py --server ${API} --agent-id ${agent.id} --token ${agent.token}`);
+    await navigator.clipboard.writeText(`python agent\\main.py --server ${import.meta.env.VITE_API_URL ?? 'http://localhost:8000'} --agent-id ${agent.id} --token ${agent.token}`);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2000);
   };
@@ -123,10 +163,12 @@ export default function App() {
         <nav aria-label="Principal">
           <a className="nav-item active" href="#sedes">Sedes</a>
           <a className="nav-item" href="#resumen">Resumen</a>
+          <button className="nav-item as-button" onClick={() => setShowChannels(true)}>Notificaciones</button>
         </nav>
         <div className="sidebar-foot">
           <span className={`live-dot ${error ? 'is-error' : ''}`} />
           <span>{error ? 'Sin conexión con el servidor' : lastSync ? `Actualizado ${formatTime(lastSync.toISOString())}` : 'Conectando…'}</span>
+          <button className="btn ghost small" onClick={logout}>Salir</button>
         </div>
       </aside>
 
@@ -144,7 +186,7 @@ export default function App() {
 
         {error && (
           <div className="banner error" role="alert">
-            <strong>No se pudo cargar el panel.</strong> {error}. Verifica que el backend esté activo en {API}.
+            <strong>No se pudo cargar el panel.</strong> {error}. Verifica que el backend esté activo.
           </div>
         )}
 
@@ -153,7 +195,7 @@ export default function App() {
             <div>
               <strong>Sede “{setup.site.name}” creada.</strong>
               <p>Ejecuta este comando en el equipo de la sede para iniciar el agente.</p>
-              <code>python agent\main.py --server {API} --agent-id {setup.agent.id} --token {setup.agent.token}</code>
+              <code>python agent\main.py --server {import.meta.env.VITE_API_URL ?? 'http://localhost:8000'} --agent-id {setup.agent.id} --token {setup.agent.token}</code>
             </div>
             <div className="banner-actions">
               <button className="btn ghost" onClick={() => void copyCommand(setup.agent)}>{copied ? 'Copiado' : 'Copiar comando'}</button>
@@ -177,7 +219,7 @@ export default function App() {
         ) : !sites.length ? (
           <section className="empty">
             <h2>Registra tu primera sede</h2>
-            <p>Cada sede recibe un agente local que reporta dispositivos, Internet y latencia. Tarda menos de un minuto.</p>
+            <p>Cada sede recibe un agente local que reporta dispositivos, Internet, latencia y velocidad. Tarda menos de un minuto.</p>
             <button className="btn primary" onClick={() => setShowCreate(true)}>Nueva sede</button>
           </section>
         ) : (
@@ -203,7 +245,13 @@ export default function App() {
               })}
             </section>
 
-            {selected && <SiteDetail site={selected} onCategoryChange={updateDevice} />}
+            {selected && (
+              <SiteDetail
+                site={selected}
+                onCategoryChange={updateDevice}
+                onReport={() => downloadReport(selected.id, selected.name).catch((reason: Error) => setError(reason.message))}
+              />
+            )}
           </div>
         )}
 
@@ -218,6 +266,8 @@ export default function App() {
             onError={setError}
           />
         )}
+
+        {showChannels && <ChannelsDialog onClose={() => setShowChannels(false)} onError={setError} />}
       </main>
     </div>
   );
@@ -232,17 +282,37 @@ function Metric({ label, value, tone }: { label: string; value: number; tone?: '
   );
 }
 
-function SiteDetail({ site, onCategoryChange }: { site: Site; onCategoryChange: (siteId: string, device: Device, category: string) => void }) {
+function SiteDetail({
+  site,
+  onCategoryChange,
+  onReport,
+}: {
+  site: Site;
+  onCategoryChange: (siteId: string, device: Device, category: string) => void;
+  onReport: () => void;
+}) {
   const health = siteHealth(site);
   const activeDevices = site.devices.filter((device) => device.is_present);
+  const statusLine =
+    site.status === 'offline'
+      ? 'Sin telemetría reciente'
+      : site.internet_status === 'healthy'
+        ? 'Internet operativo'
+        : site.internet_status === 'down'
+          ? 'Internet sin conexión'
+          : 'Internet sin medir';
+
   return (
     <section className="site-detail" aria-label={`Detalle de ${site.name}`}>
       <header className="detail-header">
         <div>
           <h2>{site.name}</h2>
-          <p>{site.location || 'Ubicación no configurada'} · Última señal {formatTime(site.last_seen_at)}</p>
+          <p>{site.location || 'Ubicación no configurada'} · Última señal {formatDateTime(site.last_seen_at)}</p>
         </div>
-        <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
+        <div className="detail-actions">
+          <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
+          <button className="btn ghost" onClick={onReport}>Descargar informe PDF</button>
+        </div>
       </header>
 
       {site.alerts.length > 0 && (
@@ -254,21 +324,19 @@ function SiteDetail({ site, onCategoryChange }: { site: Site; onCategoryChange: 
       <div className="detail-grid">
         <div className="stat">
           <span>Internet</span>
-          <strong className={site.internet_status === 'down' ? 'danger' : ''}>
-            {site.internet_status === 'healthy' ? 'Operativo' : site.internet_status === 'down' ? 'Sin conexión' : 'Sin medir'}
-          </strong>
+          <strong className={site.internet_status === 'down' ? 'danger' : ''}>{statusLine}</strong>
         </div>
         <div className="stat">
           <span>Latencia</span>
           <strong>{site.latency_ms !== null ? `${site.latency_ms} ms` : '—'}</strong>
         </div>
         <div className="stat">
-          <span>Disponibilidad</span>
-          <strong>{site.availability_percent}%</strong>
+          <span>Descarga</span>
+          <strong>{site.download_mbps !== null ? `${site.download_mbps} Mbps` : '—'}</strong>
         </div>
         <div className="stat">
-          <span>Latencia promedio</span>
-          <strong>{site.average_latency_ms !== null ? `${site.average_latency_ms} ms` : '—'}</strong>
+          <span>Disponibilidad</span>
+          <strong>{site.availability_percent}%</strong>
         </div>
       </div>
 
@@ -283,7 +351,9 @@ function SiteDetail({ site, onCategoryChange }: { site: Site; onCategoryChange: 
                 <li key={device.mac_address}>
                   <div>
                     <strong>{device.hostname || device.manufacturer || 'Equipo sin nombre'}</strong>
-                    <small>{device.ip_address ?? '—'} · {device.mac_address}</small>
+                    <small>
+                      {DEVICE_TYPE_LABELS[device.device_type] ?? 'Desconocido'} · {device.ip_address ?? '—'} · {device.mac_address}
+                    </small>
                   </div>
                   <select
                     aria-label={`Categoría de ${device.mac_address}`}
@@ -308,7 +378,7 @@ function SiteDetail({ site, onCategoryChange }: { site: Site; onCategoryChange: 
                 <li key={event.id}>
                   <span className={`event-type ${event.event_type}`}>{event.event_type === 'connected' ? 'Entró' : 'Salió'}</span>
                   <span>{event.mac_address}</span>
-                  <time>{formatTime(event.occurred_at)}</time>
+                  <time dateTime={event.occurred_at}>{formatDateTime(event.occurred_at)}</time>
                 </li>
               ))}
             </ul>
@@ -364,6 +434,84 @@ function CreateSiteDialog({
           <button type="submit" className="btn primary" disabled={submitting || !name.trim()}>{submitting ? 'Creando…' : 'Crear sede'}</button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function ChannelsDialog({ onClose, onError }: { onClose: () => void; onError: (message: string) => void }) {
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [kind, setKind] = useState<(typeof CHANNEL_KINDS)[number]['value']>('webhook');
+  const [name, setName] = useState('');
+  const [target, setTarget] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    request<Channel[]>('/api/v1/notification-channels').then(setChannels).catch((reason: Error) => onError(reason.message));
+  }, []);
+
+  const selectedKind = CHANNEL_KINDS.find((item) => item.value === kind)!;
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      const created = await request<Channel>('/api/v1/notification-channels', { method: 'POST', body: JSON.stringify({ kind, name, target }) });
+      setChannels((current) => [...current, created]);
+      setName('');
+      setTarget('');
+    } catch (reason) {
+      onError((reason as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="dialog wide" role="dialog" aria-modal="true" aria-labelledby="channels-title">
+        <div className="dialog-head">
+          <h2 id="channels-title">Notificaciones</h2>
+          <button className="btn icon" aria-label="Cerrar" onClick={onClose}>×</button>
+        </div>
+        <p className="muted">Recibe alertas cuando una sede cambia de estado. Solo se avisa al aparecer o resolverse una alerta.</p>
+
+        {channels.length > 0 ? (
+          <ul className="channel-list">
+            {channels.map((channel) => (
+              <li key={channel.id}>
+                <div>
+                  <strong>{channel.name}</strong>
+                  <small>{CHANNEL_KINDS.find((item) => item.value === channel.kind)?.label} · {channel.target_hint}</small>
+                </div>
+                <span className={`badge ${channel.enabled ? 'ok' : 'offline'}`}>{channel.enabled ? 'Activo' : 'Pausado'}</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">Aún no hay canales configurados.</p>
+        )}
+
+        <form className="channel-form" onSubmit={submit}>
+          <label>
+            Tipo
+            <select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}>
+              {CHANNEL_KINDS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+          </label>
+          <label>
+            Nombre
+            <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Ej. Equipo de soporte" required />
+          </label>
+          <label>
+            Destino
+            <input value={target} onChange={(event) => setTarget(event.target.value)} placeholder={selectedKind.hint} required />
+            <span className="hint">{selectedKind.hint}</span>
+          </label>
+          <div className="dialog-actions">
+            <button type="submit" className="btn primary" disabled={saving || !name.trim() || !target.trim()}>{saving ? 'Guardando…' : 'Agregar canal'}</button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
