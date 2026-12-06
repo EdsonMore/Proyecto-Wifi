@@ -1071,3 +1071,59 @@ select {
 .confirm-body p {
   margin: 0;
 }
+
+/* ---- Barra de salud global ---- */
+.health-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.health-bar strong { font-size: 15px; }
+.health-bar.ok { border-color: rgba(52, 199, 133, 0.35); }
+.health-bar.warning { border-color: rgba(242, 184, 75, 0.45); }
+.health-bar.danger { border-color: rgba(255, 107, 122, 0.5); }
+.health-bar ul { display: flex; gap: 18px; flex-wrap: wrap; list-style: none; margin: 0; padding: 0; color: var(--text-muted); font-size: 13px; }
+.health-bar li { display: inline-flex; align-items: center; gap: 6px; }
+.health-dot.offline { background: #6b7280; }
+
+/* ---- Alertas de una sede ---- */
+.alert-panel { display: grid; gap: 8px; margin-bottom: 16px; }
+.alert-panel .alert-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.alert-list.acknowledged li { opacity: 0.7; }
+
+/* ---- Historial ---- */
+.history { margin-bottom: 16px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.history-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.history h3 { margin: 0 0 4px; }
+.history svg { width: 100%; height: auto; margin-top: 8px; }
+.history .grid-line { stroke: var(--border); stroke-dasharray: 4 4; }
+.history .bar.ok { fill: var(--ok); }
+.history .bar.warning { fill: var(--warning); }
+.history .bar.critical { fill: var(--danger); }
+.history .latency-line { fill: none; stroke: #60a5fa; stroke-width: 2; }
+.history-axis { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+.trend { font-weight: 600; }
+.trend.ok { color: var(--ok); }
+.trend.critical { color: var(--danger); }
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.segmented button { background: transparent; color: var(--text-muted); border: 0; padding: 6px 12px; cursor: pointer; font: inherit; }
+.segmented button.active { background: var(--accent); color: #fff; }
+
+/* ---- Administración ---- */
+.admin-section { display: grid; gap: 16px; margin-top: 12px; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.data-table th, .data-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.data-table th { color: var(--text-muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+.data-table .actions { text-align: right; }
+.inline-form { display: grid; gap: 10px; max-width: 420px; }
+.inline-form h3 { margin: 0; }
+.section-actions { display: flex; justify-content: flex-end; }
+.chip { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--border); font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

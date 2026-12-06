@@ -1,43 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { ApiError, downloadReport, request, setSession } from './api';
+import { API, ApiError, downloadCsv, downloadReport, getSession, request, setSession } from './api';
+import AdminPanel from './AdminPanel';
+import AlertList from './AlertList';
+import HealthBar from './HealthBar';
+import HistoryChart from './HistoryChart';
 import Login from './Login';
+import { useEscape } from './useEscape';
+import { HEALTH_LABEL, siteHealth } from './health';
+import type { Agent, Channel, Device, Me, Site, SlaMonth } from './types';
 
-type Device = {
-  mac_address: string;
-  ip_address: string | null;
-  hostname: string | null;
-  manufacturer: string | null;
-  device_type: string;
-  randomized_mac: boolean;
-  category: string;
-  is_present: boolean;
-};
-type SlaMonth = { month: string; samples: number; availability_percent: number; target_percent: number; compliant: boolean };
-type Me = { id: string; email: string; role: 'admin' | 'viewer' };
-type PresenceEvent = { id: number; mac_address: string; event_type: string; occurred_at: string };
-type Site = {
-  id: string;
-  name: string;
-  location: string;
-  status: 'online' | 'degraded' | 'offline';
-  device_count: number;
-  present_device_count: number;
-  unknown_device_count: number;
-  last_seen_at: string | null;
-  internet_status: 'healthy' | 'down' | 'unknown';
-  latency_ms: number | null;
-  download_mbps: number | null;
-  continuity_score: number;
-  availability_percent: number;
-  average_latency_ms: number | null;
-  alerts: string[];
-  recent_events: PresenceEvent[];
-  devices: Device[];
-};
-type Agent = { id: string; site_id: string; name: string; token: string };
-type Channel = { id: string; kind: string; name: string; enabled: boolean; target_hint: string };
-
-const REFRESH_MS = 10000;
+const FALLBACK_POLL_MS = 15000;
 const CATEGORIES = [
   { value: 'unknown', label: 'Desconocido' },
   { value: 'authorized', label: 'Autorizado' },
@@ -50,12 +22,6 @@ const CHANNEL_KINDS = [
   { value: 'email', label: 'Correo', hint: 'Formato: host|puerto|usuario|clave|remitente|destino1,destino2' },
   { value: 'whatsapp', label: 'WhatsApp', hint: 'Formato: PHONE_NUMBER_ID|ACCESS_TOKEN|NUMERO_DESTINO' },
 ] as const;
-const ALERT_LABELS: Record<string, string> = {
-  unknown_devices: 'Equipo desconocido conectado',
-  critical_device: 'Equipo crítico presente',
-  internet_down: 'Internet sin conexión',
-  unusual_arrival: 'Equipo nuevo a una hora inusual',
-};
 const DEVICE_TYPE_LABELS: Record<string, string> = {
   router: 'Router / Gateway',
   computer: 'Computadora',
@@ -77,15 +43,6 @@ function formatTime(value: string) {
   return timeOnly.format(new Date(value));
 }
 
-function siteHealth(site: Site): 'critical' | 'warning' | 'ok' | 'offline' {
-  if (site.status === 'offline') return 'offline';
-  if (site.internet_status === 'down' || site.alerts.includes('critical_device')) return 'critical';
-  if (site.status === 'degraded' || site.alerts.length > 0) return 'warning';
-  return 'ok';
-}
-
-const HEALTH_LABEL = { ok: 'Operativa', warning: 'Atención', critical: 'Crítica', offline: 'Sin señal' } as const;
-
 export default function App() {
   const [authenticated, setAuthenticated] = useState(() => Boolean(sessionStorage.getItem('continuidad.session')));
   const [sites, setSites] = useState<Site[]>([]);
@@ -95,8 +52,12 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showChannels, setShowChannels] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
   const [me, setMe] = useState<Me | null>(null);
   const [editing, setEditing] = useState<Site | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Site | null>(null);
+  const [setup, setSetup] = useState<{ site: Site; agent: Agent } | null>(null);
+  const [copied, setCopied] = useState(false);
   const isAdmin = me?.role === 'admin';
 
   useEffect(() => {
@@ -104,7 +65,82 @@ export default function App() {
     request<Me>('/api/v1/auth/me').then(setMe).catch(() => setMe(null));
   }, [authenticated]);
 
-  const [pendingDelete, setPendingDelete] = useState<Site | null>(null);
+  const logout = () => {
+    setSession(null);
+    setAuthenticated(false);
+    setSites([]);
+  };
+
+  const applyDashboard = (data: Site[]) => {
+    setSites(data);
+    setError('');
+    setLastSync(new Date());
+    setLoading(false);
+  };
+
+  const loadDashboard = () =>
+    request<Site[]>('/api/v1/dashboard')
+      .then(applyDashboard)
+      .catch((reason: ApiError) => {
+        if (reason.status === 401) logout();
+        else setError(reason.message);
+      })
+      .finally(() => setLoading(false));
+
+  useEffect(() => {
+    if (!authenticated) return;
+    const token = getSession();
+    if (!token) return;
+    let source: EventSource | null = null;
+    let fallback: number | null = null;
+    let closed = false;
+
+    const startPolling = () => {
+      if (fallback === null) fallback = window.setInterval(() => void loadDashboard(), FALLBACK_POLL_MS);
+    };
+    const stopPolling = () => {
+      if (fallback !== null) window.clearInterval(fallback);
+      fallback = null;
+    };
+
+    const connect = () => {
+      if (closed) return;
+      source = new EventSource(`${API}/api/v1/stream?token=${encodeURIComponent(token)}`);
+      source.addEventListener('dashboard', (event) => {
+        stopPolling();
+        applyDashboard(JSON.parse((event as MessageEvent).data) as Site[]);
+      });
+      source.onerror = () => {
+        source?.close();
+        startPolling();
+        if (!closed) window.setTimeout(connect, 3000);
+      };
+    };
+
+    void loadDashboard();
+    connect();
+    return () => {
+      closed = true;
+      source?.close();
+      stopPolling();
+    };
+  }, [authenticated]);
+
+  const selected = useMemo(() => sites.find((site) => site.id === selectedId) ?? sites[0] ?? null, [sites, selectedId]);
+
+  const totals = useMemo(
+    () => ({
+      present: sites.reduce((total, site) => total + site.present_device_count, 0),
+      unknown: sites.reduce((total, site) => total + site.unknown_device_count, 0),
+      offline: sites.filter((site) => site.status === 'offline').length,
+      internetDown: sites.filter((site) => site.internet_status === 'down').length,
+    }),
+    [sites],
+  );
+
+  if (!authenticated) {
+    return <Login onSuccess={() => { setAuthenticated(true); setLoading(true); }} />;
+  }
 
   const deleteSite = async (site: Site) => {
     try {
@@ -127,50 +163,6 @@ export default function App() {
       setError((reason as Error).message);
     }
   };
-  const [setup, setSetup] = useState<{ site: Site; agent: Agent } | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  const logout = () => {
-    setSession(null);
-    setAuthenticated(false);
-    setSites([]);
-  };
-
-  const loadDashboard = () =>
-    request<Site[]>('/api/v1/dashboard')
-      .then((data) => {
-        setSites(data);
-        setError('');
-        setLastSync(new Date());
-      })
-      .catch((reason: ApiError) => {
-        if (reason.status === 401) logout();
-        else setError(reason.message);
-      })
-      .finally(() => setLoading(false));
-
-  useEffect(() => {
-    if (!authenticated) return;
-    void loadDashboard();
-    const timer = window.setInterval(() => void loadDashboard(), REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [authenticated]);
-
-  const selected = useMemo(() => sites.find((site) => site.id === selectedId) ?? sites[0] ?? null, [sites, selectedId]);
-
-  const totals = useMemo(
-    () => ({
-      present: sites.reduce((total, site) => total + site.present_device_count, 0),
-      unknown: sites.reduce((total, site) => total + site.unknown_device_count, 0),
-      offline: sites.filter((site) => site.status === 'offline').length,
-      internetDown: sites.filter((site) => site.internet_status === 'down').length,
-    }),
-    [sites],
-  );
-
-  if (!authenticated) {
-    return <Login onSuccess={() => { setAuthenticated(true); setLoading(true); }} />;
-  }
 
   const updateDevice = async (siteId: string, device: Device, category: string) => {
     try {
@@ -181,8 +173,9 @@ export default function App() {
     }
   };
 
+  const apiUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:8080';
   const copyCommand = async (agent: Agent) => {
-    await navigator.clipboard.writeText(`python agent\\main.py --server ${import.meta.env.VITE_API_URL ?? 'http://localhost:8000'} --agent-id ${agent.id} --token ${agent.token}`);
+    await navigator.clipboard.writeText(`python agent\\main.py --server ${apiUrl} --agent-id ${agent.id} --token ${agent.token}`);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2000);
   };
@@ -201,10 +194,12 @@ export default function App() {
           <a className="nav-item active" href="#sedes">Sedes</a>
           <a className="nav-item" href="#resumen">Resumen</a>
           <button className="nav-item as-button" onClick={() => setShowChannels(true)}>Notificaciones</button>
+          {isAdmin && <button className="nav-item as-button" onClick={() => setShowAdmin(true)}>Administración</button>}
         </nav>
         <div className="sidebar-foot">
           <span className={`live-dot ${error ? 'is-error' : ''}`} />
           <span>{error ? 'Sin conexión con el servidor' : lastSync ? `Actualizado ${formatTime(lastSync.toISOString())}` : 'Conectando…'}</span>
+          <span className="muted">{me?.email}</span>
           <button className="btn ghost small" onClick={logout}>Salir</button>
         </div>
       </aside>
@@ -217,7 +212,7 @@ export default function App() {
           </div>
           <div className="header-actions">
             <button className="btn ghost" onClick={() => void loadDashboard()}>Actualizar</button>
-            <button className="btn primary" onClick={() => setShowCreate(true)}>Nueva sede</button>
+            {isAdmin && <button className="btn primary" onClick={() => setShowCreate(true)}>Nueva sede</button>}
           </div>
         </header>
 
@@ -232,7 +227,7 @@ export default function App() {
             <div>
               <strong>Sede “{setup.site.name}” creada.</strong>
               <p>Ejecuta este comando en el equipo de la sede para iniciar el agente.</p>
-              <code>python agent\main.py --server {import.meta.env.VITE_API_URL ?? 'http://localhost:8000'} --agent-id {setup.agent.id} --token {setup.agent.token}</code>
+              <code>python agent\main.py --server {apiUrl} --agent-id {setup.agent.id} --token {setup.agent.token}</code>
             </div>
             <div className="banner-actions">
               <button className="btn ghost" onClick={() => void copyCommand(setup.agent)}>{copied ? 'Copiado' : 'Copiar comando'}</button>
@@ -240,6 +235,8 @@ export default function App() {
             </div>
           </section>
         )}
+
+        <HealthBar sites={sites} />
 
         <section id="resumen" className="summary" aria-label="Resumen">
           <Metric label="Sedes" value={sites.length} />
@@ -257,7 +254,7 @@ export default function App() {
           <section className="empty">
             <h2>Registra tu primera sede</h2>
             <p>Cada sede recibe un agente local que reporta dispositivos, Internet, latencia y velocidad. Tarda menos de un minuto.</p>
-            <button className="btn primary" onClick={() => setShowCreate(true)}>Nueva sede</button>
+            {isAdmin && <button className="btn primary" onClick={() => setShowCreate(true)}>Nueva sede</button>}
           </section>
         ) : (
           <div className="workspace">
@@ -290,6 +287,8 @@ export default function App() {
                 onReport={() => downloadReport(selected.id, selected.name).catch((reason: Error) => setError(reason.message))}
                 onEdit={() => setEditing(selected)}
                 onDelete={() => setPendingDelete(selected)}
+                onAlertsChanged={() => void loadDashboard()}
+                onError={setError}
               />
             )}
           </div>
@@ -308,6 +307,8 @@ export default function App() {
         )}
 
         {showChannels && <ChannelsDialog onClose={() => setShowChannels(false)} onError={setError} />}
+
+        {showAdmin && me && <AdminPanel currentUserId={me.id} onClose={() => setShowAdmin(false)} onError={setError} />}
 
         {editing && <EditSiteDialog site={editing} onClose={() => setEditing(null)} onSave={(name, location) => void saveSite(editing, name, location)} />}
 
@@ -352,6 +353,8 @@ function SiteDetail({
   onReport,
   onEdit,
   onDelete,
+  onAlertsChanged,
+  onError,
 }: {
   site: Site;
   isAdmin: boolean;
@@ -359,6 +362,8 @@ function SiteDetail({
   onReport: () => void;
   onEdit: () => void;
   onDelete: () => void;
+  onAlertsChanged: () => void;
+  onError: (message: string) => void;
 }) {
   const [tab, setTab] = useState<'summary' | 'map' | 'sla'>('summary');
   const health = siteHealth(site);
@@ -378,10 +383,14 @@ function SiteDetail({
         <div>
           <h2>{site.name}</h2>
           <p>{site.location || 'Ubicación no configurada'} · Última señal {formatDateTime(site.last_seen_at)}</p>
+          {site.location === 'Detectada automáticamente' && (
+            <p className="hint">Red detectada automáticamente. Ponle un nombre (por ejemplo “Casa” o “U”) con Editar.</p>
+          )}
         </div>
         <div className="detail-actions">
           <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
           <button className="btn ghost" onClick={onReport}>Informe PDF</button>
+          <button className="btn ghost" onClick={() => void downloadCsv(`/api/v1/sites/${site.id}/export.csv`, 'equipos').catch((reason: Error) => onError(reason.message))}>Equipos CSV</button>
           {isAdmin && <button className="btn ghost" onClick={onEdit}>Editar</button>}
           {isAdmin && <button className="btn danger-ghost" onClick={onDelete}>Eliminar</button>}
         </div>
@@ -406,78 +415,79 @@ function SiteDetail({
 
       {tab === 'map' && <NetworkMap site={site} />}
       {tab === 'sla' && <SlaPanel siteId={site.id} />}
-      {tab === 'summary' && <>
-      {site.alerts.length > 0 && (
-        <ul className="alert-list" aria-label="Alertas activas">
-          {site.alerts.map((alert) => <li key={alert}>{ALERT_LABELS[alert] ?? alert}</li>)}
-        </ul>
+      {tab === 'summary' && (
+        <>
+          <AlertList site={site} isAdmin={isAdmin} onChanged={onAlertsChanged} onError={onError} />
+
+          <div className="detail-grid">
+            <div className="stat">
+              <span>Internet</span>
+              <strong className={site.internet_status === 'down' ? 'danger' : ''}>{statusLine}</strong>
+            </div>
+            <div className="stat">
+              <span>Latencia</span>
+              <strong>{site.latency_ms !== null ? `${site.latency_ms} ms` : '—'}</strong>
+            </div>
+            <div className="stat">
+              <span>Descarga</span>
+              <strong>{site.download_mbps !== null ? `${site.download_mbps} Mbps` : '—'}</strong>
+            </div>
+            <div className="stat">
+              <span>Disponibilidad</span>
+              <strong>{site.availability_percent}%</strong>
+            </div>
+          </div>
+
+          <HistoryChart siteId={site.id} />
+
+          <div className="detail-columns">
+            <div className="panel">
+              <h3>Equipos activos <span className="count">{activeDevices.length}</span></h3>
+              {activeDevices.length === 0 ? (
+                <p className="muted">No hay equipos presentes en este momento.</p>
+              ) : (
+                <ul className="device-table">
+                  {activeDevices.map((device) => (
+                    <li key={device.mac_address}>
+                      <div>
+                        <strong>{device.hostname || device.manufacturer || 'Equipo sin nombre'}</strong>
+                        <small>
+                          {DEVICE_TYPE_LABELS[device.device_type] ?? 'Desconocido'} · {device.ip_address ?? '—'} · {device.mac_address}
+                        </small>
+                      </div>
+                      <select
+                        aria-label={`Categoría de ${device.mac_address}`}
+                        value={device.category}
+                        disabled={!isAdmin}
+                        onChange={(event) => onCategoryChange(site.id, device, event.target.value)}
+                      >
+                        {CATEGORIES.map((category) => <option key={category.value} value={category.value}>{category.label}</option>)}
+                      </select>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="panel">
+              <h3>Actividad reciente</h3>
+              {site.recent_events.length === 0 ? (
+                <p className="muted">Aún no hay eventos de presencia.</p>
+              ) : (
+                <ul className="event-list">
+                  {site.recent_events.slice(0, 6).map((event) => (
+                    <li key={event.id}>
+                      <span className={`event-type ${event.event_type}`}>{event.event_type === 'connected' ? 'Entró' : 'Salió'}</span>
+                      <span>{event.mac_address}</span>
+                      <time dateTime={event.occurred_at}>{formatDateTime(event.occurred_at)}</time>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </>
       )}
-
-      <div className="detail-grid">
-        <div className="stat">
-          <span>Internet</span>
-          <strong className={site.internet_status === 'down' ? 'danger' : ''}>{statusLine}</strong>
-        </div>
-        <div className="stat">
-          <span>Latencia</span>
-          <strong>{site.latency_ms !== null ? `${site.latency_ms} ms` : '—'}</strong>
-        </div>
-        <div className="stat">
-          <span>Descarga</span>
-          <strong>{site.download_mbps !== null ? `${site.download_mbps} Mbps` : '—'}</strong>
-        </div>
-        <div className="stat">
-          <span>Disponibilidad</span>
-          <strong>{site.availability_percent}%</strong>
-        </div>
-      </div>
-
-      <div className="detail-columns">
-        <div className="panel">
-          <h3>Equipos activos <span className="count">{activeDevices.length}</span></h3>
-          {activeDevices.length === 0 ? (
-            <p className="muted">No hay equipos presentes en este momento.</p>
-          ) : (
-            <ul className="device-table">
-              {activeDevices.map((device) => (
-                <li key={device.mac_address}>
-                  <div>
-                    <strong>{device.hostname || device.manufacturer || 'Equipo sin nombre'}</strong>
-                    <small>
-                      {DEVICE_TYPE_LABELS[device.device_type] ?? 'Desconocido'} · {device.ip_address ?? '—'} · {device.mac_address}
-                    </small>
-                  </div>
-                  <select
-                    aria-label={`Categoría de ${device.mac_address}`}
-                    value={device.category}
-                    onChange={(event) => onCategoryChange(site.id, device, event.target.value)}
-                  >
-                    {CATEGORIES.map((category) => <option key={category.value} value={category.value}>{category.label}</option>)}
-                  </select>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="panel">
-          <h3>Actividad reciente</h3>
-          {site.recent_events.length === 0 ? (
-            <p className="muted">Aún no hay eventos de presencia.</p>
-          ) : (
-            <ul className="event-list">
-              {site.recent_events.slice(0, 6).map((event) => (
-                <li key={event.id}>
-                  <span className={`event-type ${event.event_type}`}>{event.event_type === 'connected' ? 'Entró' : 'Salió'}</span>
-                  <span>{event.mac_address}</span>
-                  <time dateTime={event.occurred_at}>{formatDateTime(event.occurred_at)}</time>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
-      </>}
     </section>
   );
 }
@@ -577,8 +587,9 @@ function ConfirmDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  useEscape(onCancel);
   return (
-    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }} onKeyDown={(event) => { if (event.key === 'Escape') onCancel(); }}>
+    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
         <h2 id="confirm-title">{title}</h2>
         <div className="confirm-body">{children}</div>
@@ -594,6 +605,7 @@ function ConfirmDialog({
 function EditSiteDialog({ site, onClose, onSave }: { site: Site; onClose: () => void; onSave: (name: string, location: string) => void }) {
   const [name, setName] = useState(site.name);
   const [location, setLocation] = useState(site.location);
+  useEscape(onClose);
   return (
     <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title" onSubmit={(event) => { event.preventDefault(); onSave(name, location); }}>
@@ -628,6 +640,7 @@ function CreateSiteDialog({
   const [name, setName] = useState('');
   const [location, setLocation] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  useEscape(onClose);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -667,6 +680,7 @@ function CreateSiteDialog({
 
 function ChannelsDialog({ onClose, onError }: { onClose: () => void; onError: (message: string) => void }) {
   const [channels, setChannels] = useState<Channel[]>([]);
+  useEscape(onClose);
   const [kind, setKind] = useState<(typeof CHANNEL_KINDS)[number]['value']>('webhook');
   const [name, setName] = useState('');
   const [target, setTarget] = useState('');

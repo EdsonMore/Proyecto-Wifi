@@ -1,4 +1,4 @@
-export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
+export const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8080';
 
 const TOKEN_KEY = 'continuidad.session';
 
@@ -37,17 +37,27 @@ export async function request<T = unknown>(path: string, options: RequestInit = 
   return response.json() as Promise<T>;
 }
 
-export async function downloadReport(siteId: string, siteName: string) {
+async function downloadFile(path: string, fallbackName: string, errorMessage: string) {
   const token = getSession();
-  const response = await fetch(`${API}/api/v1/sites/${siteId}/report.pdf`, {
+  const response = await fetch(`${API}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
-  if (!response.ok) throw new ApiError('No se pudo generar el informe', response.status);
+  if (!response.ok) throw new ApiError(errorMessage, response.status);
+  const disposition = response.headers.get('Content-Disposition') ?? '';
+  const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? fallbackName;
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `informe-${siteName.toLowerCase().replace(/\s+/g, '-')}.pdf`;
+  link.download = name;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+export function downloadReport(siteId: string, siteName: string) {
+  return downloadFile(`/api/v1/sites/${siteId}/report.pdf`, `informe-${siteName.toLowerCase().replace(/\s+/g, '-')}.pdf`, 'No se pudo generar el informe');
+}
+
+export function downloadCsv(path: string, fallbackName: string) {
+  return downloadFile(path, `${fallbackName}.csv`, 'No se pudo exportar el archivo');
 }
