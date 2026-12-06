@@ -8,6 +8,7 @@ import subprocess
 import socket
 import time
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -40,12 +41,29 @@ def parse_arp_output(output: str) -> list[dict]:
     return list(devices.values())
 
 
+def resolve_hostname(ip: str) -> str | None:
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+    except OSError:
+        return None
+    return None if name == ip else name[:255]
+
+
+def enrich_hostnames(devices: list[dict]) -> list[dict]:
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        names = list(pool.map(lambda device: resolve_hostname(device["ip_address"]) if device.get("ip_address") else None, devices))
+    for device, name in zip(devices, names):
+        if name:
+            device["hostname"] = name
+    return devices
+
+
 def discover_devices() -> list[dict]:
     try:
         output = subprocess.check_output(["arp", "-a"], text=True, timeout=5, stderr=subprocess.DEVNULL)
     except (FileNotFoundError, subprocess.SubprocessError):
         return []
-    return parse_arp_output(output)
+    return enrich_hostnames(parse_arp_output(output))
 
 
 def check_internet() -> tuple[bool, float | None]:
@@ -57,7 +75,7 @@ def check_internet() -> tuple[bool, float | None]:
         return False, None
 
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
 
 
@@ -96,18 +114,48 @@ def measure_download_mbps(url: str = SPEED_TEST_URL, timeout: float = 15.0) -> f
     return round((received * 8) / elapsed / 1_000_000, 2)
 
 
+def default_gateway_ip() -> str | None:
+    try:
+        if platform.system() == "Windows":
+            output = subprocess.check_output(["route", "print", "0.0.0.0"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+            for line in output.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
+                    return parts[2]
+        else:
+            output = subprocess.check_output(["ip", "route", "show", "default"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+            parts = output.split()
+            return parts[parts.index("via") + 1] if "via" in parts else None
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    return None
+
+
+def network_fingerprint(devices: list[dict], gateway_ip: str | None) -> str | None:
+    if not gateway_ip:
+        return None
+    for device in devices:
+        if device.get("ip_address") == gateway_ip:
+            return device["mac_address"].replace("-", ":").lower()
+    return None
+
+
 def build_snapshot(
     devices: list[dict],
     internet_reachable: bool | None = None,
     latency_ms: float | None = None,
     download_mbps: float | None = None,
+    gateway_ip: str | None = None,
 ) -> dict:
+    gateway = gateway_ip or default_gateway_ip()
     return {
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "devices": devices,
         "internet_reachable": internet_reachable,
         "latency_ms": latency_ms,
         "download_mbps": download_mbps,
+        "gateway_ip": gateway,
+        "network_fingerprint": network_fingerprint(devices, gateway),
     }
 
 
@@ -141,6 +189,7 @@ def run_agent(base_url: str, agent_id: str, token: str, interval: int, speed_eve
     download_mbps = None
     check_for_update(base_url)
     while True:
+        started = time.perf_counter()
         devices = discover_devices()
         internet_reachable, latency_ms = check_internet()
         if internet_reachable and cycle % speed_every == 0:
@@ -149,7 +198,7 @@ def run_agent(base_url: str, agent_id: str, token: str, interval: int, speed_eve
         internet_text = f"Internet OK ({latency_ms} ms, {download_mbps} Mbps)" if internet_reachable else "Internet sin conexión"
         print(f"Telemetría enviada: {len(devices)} dispositivos | {internet_text}", flush=True)
         cycle += 1
-        time.sleep(max(interval, 1))
+        time.sleep(max(max(interval, 1) - (time.perf_counter() - started), 0.5))
 
 
 def main() -> None:
