@@ -11,6 +11,7 @@ from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
 from .report import build_site_report_pdf
 from .scoring import continuity_score
+from .sla import monthly_sla
 from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
@@ -137,6 +138,16 @@ def _get_site_or_404(db: Session, site_id: str) -> Site:
     if site is None:
         raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
     return site
+
+
+@router.get("/sites/{site_id}/sla")
+def site_sla(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> list[dict]:
+    _get_site_or_404(db, site_id)
+    measurements = [
+        {"measured_at": measurement.measured_at, "internet_reachable": measurement.internet_reachable}
+        for measurement in db.scalars(select(HealthMeasurement).where(HealthMeasurement.site_id == site_id))
+    ]
+    return monthly_sla(measurements, get_settings().sla_target_percent)
 
 
 @router.get("/sites/{site_id}", response_model=SiteResponse)

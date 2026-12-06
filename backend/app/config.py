@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     telemetry_stale_seconds: int = 90
     degraded_latency_ms: float = 300
+    sla_target_percent: float = 99.5
     secret_key: str = DEFAULT_SECRET_KEY
     session_ttl_seconds: int = 43200
     watchdog_interval_seconds: int = 30
