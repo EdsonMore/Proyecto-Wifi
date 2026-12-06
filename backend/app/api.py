@@ -10,6 +10,7 @@ from .db import get_db
 from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
 from .report import build_site_report_pdf
+from .scoring import continuity_score
 from .models import Agent, Device, HealthMeasurement, NotificationChannel, PresenceEvent, Site, User
 from .schemas import (
     AgentCreate,
@@ -299,6 +300,12 @@ def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) ->
                     internet_status=("healthy" if site.internet_reachable is True else "down" if site.internet_reachable is False else "unknown"),
                     latency_ms=site.latency_ms,
                     download_mbps=site.download_mbps,
+                    continuity_score=continuity_score(
+                        availability_percent=round(sum(measurement.internet_reachable for measurement in measurements) / max(1, len(measurements)) * 100, 1),
+                        latency_ms=site.latency_ms,
+                        download_mbps=site.download_mbps,
+                        incidents=sum(measurement.internet_reachable is False for measurement in measurements),
+                    ),
                     alerts=(
                         (["unknown_devices"] if any(device.category == "unknown" and device.is_present for device in devices) else [])
                         + (["critical_device"] if any(device.category == "critical" and device.is_present for device in devices) else [])

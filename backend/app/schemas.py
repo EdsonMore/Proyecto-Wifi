@@ -189,6 +189,7 @@ class DashboardSite(BaseModel):
     internet_status: str
     latency_ms: float | None
     download_mbps: float | None
+    continuity_score: int
     alerts: list[str]
     recent_events: list[PresenceEventResponse]
     health_history: list[HealthMeasurementResponse]
