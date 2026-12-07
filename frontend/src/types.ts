@@ -33,6 +33,10 @@ export type Site = {
   internet_status: 'healthy' | 'down' | 'unknown';
   latency_ms: number | null;
   download_mbps: number | null;
+  download_mbps_contratado: number | null;
+  upload_mbps_contratado: number | null;
+  disponibilidad_prometida_pct: number | null;
+  network_name: string | null;
   continuity_score: number;
   availability_percent: number;
   average_latency_ms: number | null;
@@ -72,4 +76,12 @@ export type HistoryPoint = {
   availability_percent: number;
   average_latency_ms: number | null;
   samples: number;
+};
+
+export type SiteUpdate = {
+  name: string;
+  location: string;
+  download_mbps_contratado: number | null;
+  upload_mbps_contratado: number | null;
+  disponibilidad_prometida_pct: number | null;
 };

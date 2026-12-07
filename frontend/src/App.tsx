@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { API, ApiError, downloadCsv, downloadReport, getSession, request, setSession } from './api';
+import { API, ApiError, downloadCsv, downloadEvidence, downloadReport, getSession, request, setSession } from './api';
 import AdminPanel from './AdminPanel';
 import AlertList from './AlertList';
 import HealthBar from './HealthBar';
@@ -7,7 +7,7 @@ import HistoryChart from './HistoryChart';
 import Login from './Login';
 import { useEscape } from './useEscape';
 import { HEALTH_LABEL, siteHealth } from './health';
-import type { Agent, Channel, Device, Me, Site, SlaMonth } from './types';
+import type { Agent, Channel, Device, Me, Site, SiteUpdate, SlaMonth } from './types';
 
 const FALLBACK_POLL_MS = 15000;
 const CATEGORIES = [
@@ -58,6 +58,7 @@ export default function App() {
   const [pendingDelete, setPendingDelete] = useState<Site | null>(null);
   const [setup, setSetup] = useState<{ site: Site; agent: Agent } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const isAdmin = me?.role === 'admin';
 
   useEffect(() => {
@@ -103,22 +104,35 @@ export default function App() {
       fallback = null;
     };
 
-    const connect = () => {
+    const retry = () => {
+      startPolling();
+      if (!closed) window.setTimeout(() => void connect(), 3000);
+    };
+
+    const connect = async () => {
       if (closed) return;
-      source = new EventSource(`${API}/api/v1/stream?token=${encodeURIComponent(token)}`);
+      let ticket: string;
+      try {
+        ticket = (await request<{ ticket: string }>('/api/v1/stream/ticket', { method: 'POST' })).ticket;
+      } catch (reason) {
+        if ((reason as ApiError).status === 401) logout();
+        else retry();
+        return;
+      }
+      if (closed) return;
+      source = new EventSource(`${API}/api/v1/stream?ticket=${encodeURIComponent(ticket)}`);
       source.addEventListener('dashboard', (event) => {
         stopPolling();
         applyDashboard(JSON.parse((event as MessageEvent).data) as Site[]);
       });
       source.onerror = () => {
         source?.close();
-        startPolling();
-        if (!closed) window.setTimeout(connect, 3000);
+        retry();
       };
     };
 
     void loadDashboard();
-    connect();
+    void connect();
     return () => {
       closed = true;
       source?.close();
@@ -154,9 +168,9 @@ export default function App() {
     }
   };
 
-  const saveSite = async (site: Site, name: string, location: string) => {
+  const saveSite = async (site: Site, payload: SiteUpdate) => {
     try {
-      await request(`/api/v1/sites/${site.id}`, { method: 'PATCH', body: JSON.stringify({ name, location }) });
+      await request(`/api/v1/sites/${site.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
       setEditing(null);
       await loadDashboard();
     } catch (reason) {
@@ -200,6 +214,7 @@ export default function App() {
           <span className={`live-dot ${error ? 'is-error' : ''}`} />
           <span>{error ? 'Sin conexión con el servidor' : lastSync ? `Actualizado ${formatTime(lastSync.toISOString())}` : 'Conectando…'}</span>
           <span className="muted">{me?.email}</span>
+          <button className="btn ghost small" onClick={() => setShowPassword(true)}>Cambiar contraseña</button>
           <button className="btn ghost small" onClick={logout}>Salir</button>
         </div>
       </aside>
@@ -271,7 +286,7 @@ export default function App() {
                     <span className={`health-dot ${health}`} aria-hidden="true" />
                     <span className="site-row-main">
                       <strong>{site.name}</strong>
-                      <small>{site.location || 'Ubicación no configurada'}</small>
+                      <small>{site.location || 'Ubicación no configurada'}{site.network_name ? ` · Wi-Fi ${site.network_name}` : ''}</small>
                     </span>
                     <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
                   </button>
@@ -310,7 +325,8 @@ export default function App() {
 
         {showAdmin && me && <AdminPanel currentUserId={me.id} onClose={() => setShowAdmin(false)} onError={setError} />}
 
-        {editing && <EditSiteDialog site={editing} onClose={() => setEditing(null)} onSave={(name, location) => void saveSite(editing, name, location)} />}
+        {showPassword && <PasswordDialog onClose={() => setShowPassword(false)} />}
+        {editing && <EditSiteDialog site={editing} onClose={() => setEditing(null)} onSave={(payload) => void saveSite(editing, payload)} />}
 
         {pendingDelete && (
           <ConfirmDialog
@@ -382,7 +398,7 @@ function SiteDetail({
       <header className="detail-header">
         <div>
           <h2>{site.name}</h2>
-          <p>{site.location || 'Ubicación no configurada'} · Última señal {formatDateTime(site.last_seen_at)}</p>
+          <p>{site.location || 'Ubicación no configurada'}{site.network_name ? ` · Wi-Fi ${site.network_name}` : ''} · Última señal {formatDateTime(site.last_seen_at)}</p>
           {site.location === 'Detectada automáticamente' && (
             <p className="hint">Red detectada automáticamente. Ponle un nombre (por ejemplo “Casa” o “U”) con Editar.</p>
           )}
@@ -390,6 +406,7 @@ function SiteDetail({
         <div className="detail-actions">
           <span className={`badge ${health}`}>{HEALTH_LABEL[health]}</span>
           <button className="btn ghost" onClick={onReport}>Informe PDF</button>
+          <button className="btn ghost" title="Evidencia de los últimos 30 días frente al plan contratado" onClick={() => void downloadEvidence(site.id, site.name).catch((reason: Error) => onError(reason.message))}>Incumplimiento PDF</button>
           <button className="btn ghost" onClick={() => void downloadCsv(`/api/v1/sites/${site.id}/export.csv`, 'equipos').catch((reason: Error) => onError(reason.message))}>Equipos CSV</button>
           {isAdmin && <button className="btn ghost" onClick={onEdit}>Editar</button>}
           {isAdmin && <button className="btn danger-ghost" onClick={onDelete}>Eliminar</button>}
@@ -602,15 +619,78 @@ function ConfirmDialog({
   );
 }
 
-function EditSiteDialog({ site, onClose, onSave }: { site: Site; onClose: () => void; onSave: (name: string, location: string) => void }) {
-  const [name, setName] = useState(site.name);
-  const [location, setLocation] = useState(site.location);
+function PasswordDialog({ onClose }: { onClose: () => void }) {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [message, setMessage] = useState('');
+  const [done, setDone] = useState(false);
   useEscape(onClose);
+  const mismatch = confirm.length > 0 && next !== confirm;
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      const result = await request<{ access_token: string }>('/api/v1/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: current, new_password: next }),
+      });
+      setSession(result.access_token);
+      setDone(true);
+      setMessage('Contraseña actualizada. Las demás sesiones abiertas se cerraron.');
+    } catch (reason) {
+      setMessage((reason as Error).message);
+    }
+  };
   return (
     <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title" onSubmit={(event) => { event.preventDefault(); onSave(name, location); }}>
+      <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="password-title" onSubmit={(event) => void submit(event)}>
+        <h2 id="password-title">Cambiar contraseña</h2>
+        <label>
+          Contraseña actual
+          <input type="password" autoComplete="current-password" value={current} onChange={(event) => setCurrent(event.target.value)} required autoFocus />
+        </label>
+        <label>
+          Nueva contraseña (mínimo 10 caracteres)
+          <input type="password" autoComplete="new-password" minLength={10} value={next} onChange={(event) => setNext(event.target.value)} required />
+        </label>
+        <label>
+          Repite la nueva contraseña
+          <input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} required aria-invalid={mismatch} />
+        </label>
+        {mismatch && <p className="muted" role="alert">Las contraseñas no coinciden.</p>}
+        {message && <p className="muted" role="status">{message}</p>}
+        <div className="dialog-actions">
+          <button type="button" className="btn ghost" onClick={onClose}>{done ? 'Cerrar' : 'Cancelar'}</button>
+          {!done && <button type="submit" className="btn primary" disabled={next.length < 10 || next !== confirm}>Guardar</button>}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+const toNumberOrNull = (value: string) => (value.trim() === '' ? null : Number(value));
+const fromNumber = (value: number | null) => (value === null ? '' : String(value));
+
+function EditSiteDialog({ site, onClose, onSave }: { site: Site; onClose: () => void; onSave: (payload: SiteUpdate) => void }) {
+  const [name, setName] = useState(site.name);
+  const [location, setLocation] = useState(site.location);
+  const [download, setDownload] = useState(fromNumber(site.download_mbps_contratado));
+  const [upload, setUpload] = useState(fromNumber(site.upload_mbps_contratado));
+  const [availability, setAvailability] = useState(fromNumber(site.disponibilidad_prometida_pct));
+  useEscape(onClose);
+  const submit = () =>
+    onSave({
+      name,
+      location,
+      download_mbps_contratado: toNumberOrNull(download),
+      upload_mbps_contratado: toNumberOrNull(upload),
+      disponibilidad_prometida_pct: toNumberOrNull(availability),
+    });
+  return (
+    <div className="overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title" onSubmit={(event) => { event.preventDefault(); submit(); }}>
         <h2 id="edit-title">Editar sede</h2>
-        <p className="muted">Cambia el nombre o la ubicación. Los datos de telemetría se conservan.</p>
+        <p className="muted">Cambia el nombre, la ubicación o el plan contratado. Los datos de telemetría se conservan.</p>
         <label>
           Nombre
           <input value={name} onChange={(event) => setName(event.target.value)} required autoFocus />
@@ -619,6 +699,21 @@ function EditSiteDialog({ site, onClose, onSave }: { site: Site; onClose: () => 
           Ubicación
           <input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="Ej. Piura" />
         </label>
+        <fieldset className="plan-fields">
+          <legend>Plan contratado con el proveedor</legend>
+          <label>
+            Descarga (Mbps)
+            <input type="number" min="0" step="0.1" value={download} onChange={(event) => setDownload(event.target.value)} />
+          </label>
+          <label>
+            Subida (Mbps)
+            <input type="number" min="0" step="0.1" value={upload} onChange={(event) => setUpload(event.target.value)} />
+          </label>
+          <label>
+            Disponibilidad prometida (%)
+            <input type="number" min="0" max="100" step="0.01" value={availability} onChange={(event) => setAvailability(event.target.value)} />
+          </label>
+        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="btn ghost" onClick={onClose}>Cancelar</button>
           <button type="submit" className="btn primary" disabled={!name.trim()}>Guardar</button>

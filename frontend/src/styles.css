@@ -672,6 +672,22 @@ select {
   border-color: var(--focus);
 }
 
+.plan-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.plan-fields legend {
+  padding: 0 6px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

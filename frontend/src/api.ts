@@ -58,6 +58,10 @@ export function downloadReport(siteId: string, siteName: string) {
   return downloadFile(`/api/v1/sites/${siteId}/report.pdf`, `informe-${siteName.toLowerCase().replace(/\s+/g, '-')}.pdf`, 'No se pudo generar el informe');
 }
 
+export function downloadEvidence(siteId: string, siteName: string) {
+  return downloadFile(`/api/v1/sites/${siteId}/evidence.pdf`, `incumplimiento-${siteName.toLowerCase().replace(/\s+/g, '-')}.pdf`, 'No se pudo generar el informe de incumplimiento');
+}
+
 export function downloadCsv(path: string, fallbackName: string) {
   return downloadFile(path, `${fallbackName}.csv`, 'No se pudo exportar el archivo');
 }
