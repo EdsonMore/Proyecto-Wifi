@@ -396,7 +396,12 @@ def _resolve_network_site(db: Session, agent: Agent, payload: SnapshotIn) -> str
             network.gateway_ip = payload.gateway_ip
         return network.site_id
     origin = db.get(Site, agent.site_id)
-    if origin is not None and not db.scalar(select(Network).where(Network.site_id == origin.id)):
+    origin_is_unused = (
+        origin is not None
+        and origin.last_seen_at is None
+        and not db.scalar(select(Network).where(Network.site_id == origin.id))
+    )
+    if origin_is_unused:
         site_id = origin.id
     else:
         label = payload.gateway_ip or fingerprint
