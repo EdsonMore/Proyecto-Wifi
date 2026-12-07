@@ -3,11 +3,14 @@ import hashlib
 import hmac
 import json
 import os
-import threading
 import time
-from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .models import LoginFailure
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -17,34 +20,22 @@ MAX_FAILED_LOGINS = 5
 LOGIN_WINDOW_SECONDS = 900
 
 
-class LoginThrottle:
-    def __init__(self, max_failures: int, window_seconds: int) -> None:
-        self.max_failures = max_failures
-        self.window_seconds = window_seconds
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
-
-    def _recent(self, key: str) -> deque[float]:
-        failures = self._failures[key]
-        cutoff = time.monotonic() - self.window_seconds
-        while failures and failures[0] < cutoff:
-            failures.popleft()
-        return failures
-
-    def is_blocked(self, key: str) -> bool:
-        with self._lock:
-            return len(self._recent(key)) >= self.max_failures
-
-    def record_failure(self, key: str) -> None:
-        with self._lock:
-            self._recent(key).append(time.monotonic())
-
-    def reset(self, key: str) -> None:
-        with self._lock:
-            self._failures.pop(key, None)
+def is_blocked(db: Session, key: str) -> bool:
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=LOGIN_WINDOW_SECONDS)
+    count = db.scalar(select(func.count()).select_from(LoginFailure).where(LoginFailure.key == key, LoginFailure.occurred_at >= cutoff))
+    return count >= MAX_FAILED_LOGINS
 
 
-login_throttle = LoginThrottle(MAX_FAILED_LOGINS, LOGIN_WINDOW_SECONDS)
+def record_failure(db: Session, key: str) -> None:
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=LOGIN_WINDOW_SECONDS)
+    db.execute(delete(LoginFailure).where(LoginFailure.occurred_at < cutoff))
+    db.add(LoginFailure(key=key))
+    db.commit()
+
+
+def reset_failures(db: Session, key: str) -> None:
+    db.execute(delete(LoginFailure).where(LoginFailure.key == key))
+    db.commit()
 
 
 def hash_password(password: str) -> str:
@@ -75,7 +66,7 @@ def _sign(payload: bytes) -> str:
 
 
 def issue_token(user_id: str, role: str, ttl_seconds: int) -> str:
-    body = json.dumps({"sub": user_id, "role": role, "exp": int(time.time()) + ttl_seconds}, separators=(",", ":")).encode()
+    body = json.dumps({"sub": user_id, "role": role, "iat": time.time(), "exp": int(time.time()) + ttl_seconds}, separators=(",", ":")).encode()
     encoded = base64.urlsafe_b64encode(body).decode().rstrip("=")
     return f"{encoded}.{_sign(encoded.encode())}"
 

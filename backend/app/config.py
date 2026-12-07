@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     secret_key: str = DEFAULT_SECRET_KEY
     session_ttl_seconds: int = 43200
     watchdog_interval_seconds: int = 30
+    retention_days: int = 90
     admin_email: str | None = None
     admin_password: str | None = None
 

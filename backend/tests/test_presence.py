@@ -15,7 +15,7 @@ def test_presence_history_records_connect_and_disconnect(session_headers):
         client.post(url, headers=headers, json={"devices": [{"mac_address": "AA:BB:CC:DD:EE:FF"}]})
         client.post(url, headers=headers, json={"devices": []})
 
-        response = client.get(f"/api/v1/sites/{site['id']}/presence")
+        response = client.get(f"/api/v1/sites/{site['id']}/presence", headers=session_headers)
 
         assert response.status_code == 200
         assert [event["event_type"] for event in response.json()] == ["disconnected", "connected"]

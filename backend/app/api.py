@@ -1,5 +1,9 @@
 import csv
 import hashlib
+import hmac
+import secrets
+import threading
+import unicodedata
 import io
 import json
 import queue
@@ -8,9 +12,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -18,11 +22,12 @@ from .db import SessionLocal, get_db
 from .realtime import broadcaster
 from .device_types import classify_device
 from .notifications import compute_transitions, dispatch_alert
-from .report import build_site_report_pdf
+from .evidence import summarize_evidence
+from .report import build_breach_report_pdf, build_site_report_pdf
 from .anomaly import is_unusual_arrival
 from .scoring import continuity_score
 from .sla import monthly_sla
-from .models import Agent, AlertAcknowledgement, AlertEvent, AuditEvent, Device, HealthMeasurement, Network, NotificationChannel, PresenceEvent, Site, User
+from .models import Agent, AlertAcknowledgement, AlertEvent, AuditEvent, Device, HealthMeasurement, Network, NotificationChannel, Outage, PresenceEvent, Site, SpeedTest, User
 from .schemas import (
     AgentCreate,
     AgentResponse,
@@ -36,6 +41,7 @@ from .schemas import (
     DeviceUpdate,
     HealthMeasurementResponse,
     LoginIn,
+    PasswordChange,
     NotificationChannelCreate,
     NotificationChannelResponse,
     SiteCreate,
@@ -48,12 +54,15 @@ from .schemas import (
     UserCreate,
     UserResponse,
 )
-from .schemas import as_utc
-from .security import hash_password, issue_token, login_throttle, read_token, verify_password
+from .schemas import PLAN_FIELDS, as_utc, normalize_mac
+from .security import hash_password, is_blocked, issue_token, read_token, record_failure, reset_failures, verify_password
 
 router = APIRouter(prefix="/api/v1")
 STREAM_HEARTBEAT_SECONDS = 5.0
 STREAM_DEBOUNCE_SECONDS = 0.15
+STREAM_TICKET_SECONDS = 30
+_stream_tickets: dict[str, tuple[str, float]] = {}
+_stream_tickets_lock = threading.Lock()
 ALERT_KEYS = {"unknown_devices", "critical_device", "internet_down", "unusual_arrival"}
 HISTORY_SPANS = {"24h": (timedelta(hours=24), 60), "7d": (timedelta(days=7), 360)}
 
@@ -65,10 +74,19 @@ def now() -> datetime:
 def current_user(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> User:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión requerida"})
-    claims = read_token(authorization.removeprefix("Bearer "))
+    user = _user_from_token(db, authorization.removeprefix("Bearer "))
+    if user is None:
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
+    return user
+
+
+def _user_from_token(db: Session, token: str) -> User | None:
+    claims = read_token(token)
     user = db.get(User, claims["sub"]) if claims else None
     if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
+        return None
+    if user.password_changed_at is not None and claims.get("iat", 0) < as_utc(user.password_changed_at).timestamp():
+        return None
     return user
 
 
@@ -81,15 +99,38 @@ def require_admin(user: User = Depends(current_user)) -> User:
 @router.post("/auth/login", response_model=TokenResponse)
 def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
     throttle_key = f"{client_host(request)}|{payload.email.lower()}"
-    if login_throttle.is_blocked(throttle_key):
+    if is_blocked(db, throttle_key):
         raise HTTPException(status_code=429, detail={"code": "TOO_MANY_ATTEMPTS", "message": "Demasiados intentos. Espera 15 minutos e inténtalo de nuevo"})
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
-        login_throttle.record_failure(throttle_key)
+        record_failure(db, throttle_key)
         raise HTTPException(status_code=401, detail={"code": "INVALID_CREDENTIALS", "message": "Correo o contraseña incorrectos"})
-    login_throttle.reset(throttle_key)
+    reset_failures(db, throttle_key)
     token = issue_token(user_id=user.id, role=user.role, ttl_seconds=get_settings().session_ttl_seconds)
     return TokenResponse(access_token=token, role=user.role)
+
+
+@router.post("/auth/password", response_model=TokenResponse)
+def change_password(payload: PasswordChange, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> TokenResponse:
+    throttle_key = f"{client_host(request)}|password|{user.id}"
+    if is_blocked(db, throttle_key):
+        raise HTTPException(status_code=429, detail={"code": "TOO_MANY_ATTEMPTS", "message": "Demasiados intentos. Espera 15 minutos e inténtalo de nuevo"})
+    if not verify_password(payload.current_password, user.password_hash):
+        record_failure(db, throttle_key)
+        raise HTTPException(status_code=401, detail={"code": "INVALID_CREDENTIALS", "message": "La contraseña actual no es correcta"})
+    reset_failures(db, throttle_key)
+    user.password_hash = hash_password(payload.new_password)
+    user.password_changed_at = now()
+    audit(db, user, "user.password", "user", user.id, f"{user.email} cambió su contraseña")
+    db.commit()
+    token = issue_token(user_id=user.id, role=user.role, ttl_seconds=get_settings().session_ttl_seconds)
+    return TokenResponse(access_token=token, role=user.role)
+
+
+def _safe_filename(prefix: str, name: str, extension: str) -> str:
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    slug = "-".join("".join(char if char.isalnum() else " " for char in ascii_name.lower()).split()) or "sede"
+    return f"{prefix}-{slug}.{extension}"
 
 
 def client_host(request: Request) -> str:
@@ -188,7 +229,7 @@ def site_report(site_id: str, _: User = Depends(current_user), db: Session = Dep
         availability_percent=dashboard_site.availability_percent,
         present_devices=present,
     )
-    filename = f"informe-{site.name.lower().replace(' ', '-')}.pdf"
+    filename = _safe_filename("informe", site.name, "pdf")
     return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
@@ -282,6 +323,9 @@ def update_site(site_id: str, payload: SiteUpdate, actor: User = Depends(require
         site.name = payload.name
     if payload.location is not None:
         site.location = payload.location
+    for field in PLAN_FIELDS:
+        if field in payload.model_fields_set:
+            setattr(site, field, getattr(payload, field))
     audit(db, actor, "site.update", "site", site.id, f"Editó sede “{previous_name}” → “{site.name}”")
     db.commit()
     db.refresh(site)
@@ -336,7 +380,7 @@ def ingest_snapshot(
     agent = db.get(Agent, agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail={"code": "AGENT_NOT_FOUND", "message": "Agent not found"})
-    if authorization != f"Bearer {agent.token}":
+    if not hmac.compare_digest((authorization or "").encode(), f"Bearer {agent.token}".encode()):
         raise HTTPException(status_code=401, detail={"code": "INVALID_AGENT_TOKEN", "message": "Invalid agent token"})
 
     captured_at = payload.captured_at
@@ -376,14 +420,97 @@ def ingest_snapshot(
     site.latency_ms = payload.latency_ms
     if payload.download_mbps is not None:
         site.download_mbps = payload.download_mbps
+    if payload.network_name:
+        site.network_name = payload.network_name
     if payload.internet_reachable is not None:
         db.add(HealthMeasurement(site_id=site_id, internet_reachable=payload.internet_reachable, latency_ms=payload.latency_ms, measured_at=captured_at))
+        _track_outage(db, site_id, payload.internet_reachable, captured_at)
+    if payload.speed_method and (payload.download_mbps is not None or payload.upload_mbps is not None):
+        db.add(SpeedTest(site_id=site_id, measured_at=captured_at, download_mbps=payload.download_mbps, upload_mbps=payload.upload_mbps, method=payload.speed_method))
     db.commit()
     current = _site_alert_state(db, site)
     for transition, alert in compute_transitions(previous, current):
         dispatch_alert(db, site.name, transition, alert, site.id)
     db.commit()
     return SnapshotResponse(received_devices=len(devices), processed_at=now())
+
+
+def _track_outage(db: Session, site_id: str, reachable: bool, at: datetime) -> None:
+    open_outage = db.scalar(select(Outage).where(Outage.site_id == site_id, Outage.ended_at.is_(None)).order_by(Outage.started_at.desc()).limit(1))
+    if not reachable and open_outage is None:
+        db.add(Outage(site_id=site_id, started_at=at))
+    elif reachable and open_outage is not None:
+        open_outage.ended_at = at
+        open_outage.duration_seconds = max(0, int((at - as_utc(open_outage.started_at)).total_seconds()))
+
+
+def _evidence(db: Session, site: Site, start: datetime | None, end: datetime | None) -> dict:
+    end = as_utc(end) if end else now()
+    start = as_utc(start) if start else end - timedelta(days=30)
+    if start >= end:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_RANGE", "message": "La fecha inicial debe ser anterior a la final"})
+    reachability = list(db.scalars(select(HealthMeasurement.internet_reachable).where(HealthMeasurement.site_id == site.id, HealthMeasurement.measured_at >= start, HealthMeasurement.measured_at <= end)))
+    tests = list(db.scalars(select(SpeedTest).where(SpeedTest.site_id == site.id, SpeedTest.measured_at >= start, SpeedTest.measured_at <= end).order_by(SpeedTest.measured_at)))
+    outages = db.scalars(
+        select(Outage)
+        .where(Outage.site_id == site.id, Outage.started_at <= end, (Outage.ended_at.is_(None)) | (Outage.ended_at >= start))
+        .order_by(Outage.started_at)
+    )
+    outage_rows = [
+        {
+            "started_at": as_utc(outage.started_at).isoformat(),
+            "ended_at": as_utc(outage.ended_at).isoformat() if outage.ended_at else None,
+            "duration_seconds": outage.duration_seconds,
+        }
+        for outage in outages
+    ]
+    summary = summarize_evidence(
+        reachability,
+        [test.download_mbps for test in tests if test.download_mbps is not None],
+        [test.upload_mbps for test in tests if test.upload_mbps is not None],
+        site.download_mbps_contratado,
+        site.upload_mbps_contratado,
+        site.disponibilidad_prometida_pct,
+    )
+    return {
+        "site_id": site.id,
+        "site_name": site.name,
+        "from": start.isoformat(),
+        "to": end.isoformat(),
+        "contract": {"download_mbps": site.download_mbps_contratado, "upload_mbps": site.upload_mbps_contratado, "availability_percent": site.disponibilidad_prometida_pct},
+        **summary,
+        "outages": outage_rows,
+        "total_outage_seconds": sum(row["duration_seconds"] or 0 for row in outage_rows),
+        "speed_samples": [
+            {"measured_at": as_utc(test.measured_at).isoformat(), "download_mbps": test.download_mbps, "upload_mbps": test.upload_mbps, "method": test.method}
+            for test in tests
+        ],
+    }
+
+
+@router.get("/sites/{site_id}/evidence")
+def site_evidence(
+    site_id: str,
+    start: datetime | None = Query(default=None, alias="from"),
+    end: datetime | None = Query(default=None, alias="to"),
+    _: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _evidence(db, _get_site_or_404(db, site_id), start, end)
+
+
+@router.get("/sites/{site_id}/evidence.pdf")
+def site_evidence_pdf(
+    site_id: str,
+    start: datetime | None = Query(default=None, alias="from"),
+    end: datetime | None = Query(default=None, alias="to"),
+    _: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    site = _get_site_or_404(db, site_id)
+    pdf = build_breach_report_pdf(_evidence(db, site, start, end))
+    filename = _safe_filename("incumplimiento", site.name, "pdf")
+    return Response(content=pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 def _resolve_network_site(db: Session, agent: Agent, payload: SnapshotIn) -> str:
@@ -534,8 +661,7 @@ def site_export_csv(site_id: str, _: User = Depends(current_user), db: Session =
 def _csv_response(rows: list[list], base_name: str) -> StreamingResponse:
     buffer = io.StringIO()
     csv.writer(buffer).writerows(rows)
-    slug = base_name.lower().replace(" ", "-")
-    filename = f"{slug}-{now().strftime('%Y%m%d-%H%M')}.csv"
+    filename = _safe_filename(base_name, now().strftime("%Y%m%d-%H%M"), "csv")
     return StreamingResponse(
         iter(["\ufeff" + buffer.getvalue()]),
         media_type="text/csv; charset=utf-8",
@@ -551,12 +677,31 @@ def alerts_export_csv(_: User = Depends(current_user), db: Session = Depends(get
     return _csv_response(rows, "alertas")
 
 
+@router.post("/stream/ticket")
+def stream_ticket(user: User = Depends(current_user)) -> dict:
+    ticket = secrets.token_urlsafe(32)
+    current = time.monotonic()
+    with _stream_tickets_lock:
+        for key in [key for key, (_, expires) in _stream_tickets.items() if expires < current]:
+            del _stream_tickets[key]
+        _stream_tickets[ticket] = (user.id, current + STREAM_TICKET_SECONDS)
+    return {"ticket": ticket, "expires_in": STREAM_TICKET_SECONDS}
+
+
+def consume_stream_ticket(ticket: str) -> str | None:
+    with _stream_tickets_lock:
+        entry = _stream_tickets.pop(ticket, None)
+    if entry is None or entry[1] < time.monotonic():
+        return None
+    return entry[0]
+
+
 @router.get("/stream")
-def live_dashboard(token: str, db: Session = Depends(get_db)) -> StreamingResponse:
-    claims = read_token(token)
-    user = db.get(User, claims["sub"]) if claims else None
+def live_dashboard(ticket: str, db: Session = Depends(get_db)) -> StreamingResponse:
+    user_id = consume_stream_ticket(ticket)
+    user = db.get(User, user_id) if user_id else None
     if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Sesión inválida o expirada"})
+        raise HTTPException(status_code=401, detail={"code": "UNAUTHENTICATED", "message": "Ticket inválido o vencido"})
     return StreamingResponse(
         _dashboard_events(user.id),
         media_type="text/event-stream",
@@ -585,10 +730,42 @@ def _dashboard_events(user_id: str):
 
 
 @router.get("/sites/{site_id}/presence", response_model=list[PresenceEventResponse])
-def presence(site_id: str, db: Session = Depends(get_db)) -> list[PresenceEvent]:
+def presence(site_id: str, _: User = Depends(current_user), db: Session = Depends(get_db)) -> list[PresenceEvent]:
     if db.get(Site, site_id) is None:
         raise HTTPException(status_code=404, detail={"code": "SITE_NOT_FOUND", "message": "Site not found"})
     return list(db.scalars(select(PresenceEvent).where(PresenceEvent.site_id == site_id).order_by(PresenceEvent.occurred_at.desc()).limit(50)))
+
+
+def _mac_or_422(mac_address: str) -> str:
+    try:
+        return normalize_mac(mac_address)
+    except ValueError:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_MAC", "message": "Dirección MAC no válida"}) from None
+
+
+@router.get("/devices/{mac_address}/export")
+def export_device_data(mac_address: str, _: User = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    mac = _mac_or_422(mac_address)
+    devices = list(db.scalars(select(Device).where(Device.mac_address == mac)))
+    events = list(db.scalars(select(PresenceEvent).where(PresenceEvent.mac_address == mac).order_by(PresenceEvent.occurred_at)))
+    if not devices and not events:
+        raise HTTPException(status_code=404, detail={"code": "DEVICE_NOT_FOUND", "message": "No hay datos para esa MAC"})
+    return {
+        "mac_address": mac,
+        "exported_at": now().isoformat(),
+        "devices": [{"site_id": device.site_id, **DashboardDevice.model_validate(device).model_dump(mode="json")} for device in devices],
+        "presence_events": [{"site_id": event.site_id, "event_type": event.event_type, "occurred_at": as_utc(event.occurred_at).isoformat()} for event in events],
+    }
+
+
+@router.delete("/devices/{mac_address}")
+def erase_device_data(mac_address: str, actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
+    mac = _mac_or_422(mac_address)
+    devices_deleted = db.execute(delete(Device).where(Device.mac_address == mac)).rowcount
+    events_deleted = db.execute(delete(PresenceEvent).where(PresenceEvent.mac_address == mac)).rowcount
+    audit(db, actor, "device.erase", "device", None, f"Borró los datos del equipo {mac[:8]}:••:••:•• ({devices_deleted} registros, {events_deleted} eventos)")
+    db.commit()
+    return {"devices_deleted": devices_deleted, "presence_events_deleted": events_deleted}
 
 
 @router.get("/dashboard", response_model=list[DashboardSite])
@@ -623,6 +800,10 @@ def dashboard(_: User = Depends(current_user), db: Session = Depends(get_db)) ->
                     internet_status=("healthy" if site.internet_reachable is True else "down" if site.internet_reachable is False else "unknown"),
                     latency_ms=site.latency_ms,
                     download_mbps=site.download_mbps,
+                    download_mbps_contratado=site.download_mbps_contratado,
+                    upload_mbps_contratado=site.upload_mbps_contratado,
+                    disponibilidad_prometida_pct=site.disponibilidad_prometida_pct,
+                    network_name=site.network_name,
                     continuity_score=continuity_score(
                         availability_percent=round(sum(measurement.internet_reachable for measurement in measurements) / max(1, len(measurements)) * 100, 1),
                         latency_ms=site.latency_ms,

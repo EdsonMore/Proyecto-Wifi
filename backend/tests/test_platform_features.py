@@ -8,7 +8,6 @@ from app import notifications
 from app.db import SessionLocal
 from app.main import app
 from app.models import AlertEvent, HealthMeasurement, Site
-from app.security import LoginThrottle
 
 
 def _create_viewer(client: TestClient, session_headers: dict, password: str = "clave-segura-123") -> tuple[str, dict]:
@@ -86,15 +85,6 @@ def test_login_is_blocked_after_repeated_failures(session_headers):
         assert statuses[:5] == [401] * 5
         assert statuses[5] == 429
         assert client.post("/api/v1/auth/login", json={"email": email, "password": "clave-segura-123"}).status_code == 429
-
-
-def test_login_throttle_window_expires():
-    throttle = LoginThrottle(max_failures=2, window_seconds=60)
-    throttle.record_failure("k")
-    throttle.record_failure("k")
-    assert throttle.is_blocked("k")
-    throttle._failures["k"].clear()
-    assert not throttle.is_blocked("k")
 
 
 def test_acknowledging_alert_is_reflected_in_dashboard_and_audited(session_headers):

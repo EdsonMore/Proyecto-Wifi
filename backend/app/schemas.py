@@ -20,16 +20,27 @@ class SiteCreate(BaseModel):
     location: Annotated[str, Field(max_length=200)] = ""
 
 
+Mbps = Annotated[float, Field(ge=0, le=100000)]
+Percent = Annotated[float, Field(ge=0, le=100)]
+PLAN_FIELDS = ("download_mbps_contratado", "upload_mbps_contratado", "disponibilidad_prometida_pct")
+
+
 class SiteUpdate(BaseModel):
     model_config = ConfigDict(strict=True)
     name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
     location: Annotated[str, Field(max_length=200)] | None = None
+    download_mbps_contratado: Mbps | None = None
+    upload_mbps_contratado: Mbps | None = None
+    disponibilidad_prometida_pct: Percent | None = None
 
 
 class SiteResponse(SiteCreate):
     model_config = ConfigDict(from_attributes=True)
     id: str
     last_seen_at: datetime | None
+    download_mbps_contratado: float | None = None
+    upload_mbps_contratado: float | None = None
+    disponibilidad_prometida_pct: float | None = None
 
 
 class AgentCreate(BaseModel):
@@ -73,6 +84,12 @@ class LoginIn(BaseModel):
     model_config = ConfigDict(strict=True)
     email: str
     password: str
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(strict=True)
+    current_password: Annotated[str, Field(min_length=1, max_length=128)]
+    new_password: Annotated[str, Field(min_length=10, max_length=128)]
 
 
 class TokenResponse(BaseModel):
@@ -127,6 +144,9 @@ class SnapshotIn(BaseModel):
     internet_reachable: bool | None = None
     latency_ms: float | None = Field(default=None, ge=0, le=60000)
     download_mbps: float | None = Field(default=None, ge=0, le=100000)
+    upload_mbps: float | None = Field(default=None, ge=0, le=100000)
+    speed_method: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    network_name: Annotated[str, Field(min_length=1, max_length=64)] | None = None
 
     def unique_devices(self) -> list[SnapshotDevice]:
         return list({device.mac_address: device for device in self.devices}.values())
@@ -233,6 +253,10 @@ class DashboardSite(BaseModel):
     internet_status: str
     latency_ms: float | None
     download_mbps: float | None
+    download_mbps_contratado: float | None = None
+    upload_mbps_contratado: float | None = None
+    disponibilidad_prometida_pct: float | None = None
+    network_name: str | None = None
     continuity_score: int
     alerts: list[str]
     acknowledged_alerts: list[str]

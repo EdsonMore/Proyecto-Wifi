@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .crypto import EncryptedString
 from .db import Base
 
 
@@ -23,6 +24,10 @@ class Site(Base):
     latency_ms: Mapped[float | None] = mapped_column(nullable=True)
     is_silent: Mapped[bool] = mapped_column(Boolean, default=False)
     download_mbps: Mapped[float | None] = mapped_column(nullable=True)
+    download_mbps_contratado: Mapped[float | None] = mapped_column(nullable=True)
+    upload_mbps_contratado: Mapped[float | None] = mapped_column(nullable=True)
+    disponibilidad_prometida_pct: Mapped[float | None] = mapped_column(nullable=True)
+    network_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     agents: Mapped[list["Agent"]] = relationship(back_populates="site", cascade="all, delete-orphan")
     devices: Mapped[list["Device"]] = relationship(back_populates="site", cascade="all, delete-orphan")
 
@@ -33,7 +38,7 @@ class Agent(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     site_id: Mapped[str] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120))
-    token: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    token: Mapped[str] = mapped_column(EncryptedString(512))
     site: Mapped[Site] = relationship(back_populates="agents")
 
 
@@ -46,6 +51,15 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default="viewer")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LoginFailure(Base):
+    __tablename__ = "login_failures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(300), index=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
 class NotificationChannel(Base):
@@ -54,7 +68,7 @@ class NotificationChannel(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     kind: Mapped[str] = mapped_column(String(20))
     name: Mapped[str] = mapped_column(String(120))
-    target: Mapped[str] = mapped_column(String(500))
+    target: Mapped[str] = mapped_column(EncryptedString(1024))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -138,3 +152,24 @@ class Network(Base):
     site_id: Mapped[str] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
     gateway_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Outage(Base):
+    __tablename__ = "outages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class SpeedTest(Base):
+    __tablename__ = "speed_tests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
+    measured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    download_mbps: Mapped[float | None] = mapped_column(nullable=True)
+    upload_mbps: Mapped[float | None] = mapped_column(nullable=True)
+    method: Mapped[str] = mapped_column(String(80))

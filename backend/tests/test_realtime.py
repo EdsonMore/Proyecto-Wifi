@@ -23,7 +23,7 @@ def test_hostname_is_kept_when_a_later_snapshot_has_none(session_headers):
 
 def test_stream_requires_a_valid_session():
     with TestClient(app) as client:
-        assert client.get("/api/v1/stream?token=no-valido").status_code == 401
+        assert client.get("/api/v1/stream?ticket=no-valido").status_code == 401
 
 
 def test_broadcaster_notifies_subscribers_and_unsubscribes():
