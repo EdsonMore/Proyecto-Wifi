@@ -49,10 +49,28 @@ python agent\main.py --server http://127.0.0.1:8080 --agent-id ID --token TOKEN
 
 El agente:
 
-- Lee la tabla ARP y resuelve nombres de equipo (DNS inverso).
-- Mide latencia a Internet y, cada 6 ciclos, la velocidad de descarga.
+- Lee la tabla ARP y resuelve nombres de equipo (DNS inverso). Con `--scan`, antes barre la subred /24 de su red (TCP a puertos comunes, 64 hilos) para que aparezcan equipos silenciosos.
+- Conserva los equipos vistos en los últimos 5 minutos aunque falten en un ciclo de ARP.
+- Envía el nombre de la red Wi-Fi (SSID) y el panel lo muestra junto a la sede.
+- Mide latencia a Internet y, cada 6 ciclos, la velocidad: promedio de 3 muestras de Cloudflare (o de OVH si Cloudflare falla), más la subida. Guarda el método usado.
 - Envía telemetría cada 10 s (`--interval` para cambiarlo) y se actualiza solo desde el servidor, verificando SHA-256.
 - Detecta la red por la MAC de su gateway. Si la red ya tiene sede, sus datos van ahí; si es nueva, el servidor crea una sede "Red <gateway>" que puedes renombrar.
+
+Para que arranque solo al iniciar sesión en Windows y se reinicie si se cae:
+
+```powershell
+.\scripts\install_agent_service.ps1 -Server http://127.0.0.1:8080 -AgentId ID -Token TOKEN -Scan
+.\scripts\install_agent_service.ps1 -Uninstall
+```
+
+## Evidencia contra el proveedor
+
+Edita la sede y registra el plan contratado (bajada, subida y disponibilidad prometida). Con eso:
+
+- `GET /api/v1/sites/{id}/evidence?from=...&to=...` devuelve la disponibilidad real frente a la prometida, cada caída con inicio, fin y duración, la mediana de velocidad frente a la contratada y las muestras. Sin fechas, usa los últimos 30 días.
+- `GET /api/v1/sites/{id}/evidence.pdf` genera el informe de incumplimiento (botón "Incumplimiento PDF" en el panel).
+
+Las caídas se registran como intervalos en la tabla `outages` a partir de cada medición.
 
 ## Tiempo real
 
@@ -87,6 +105,7 @@ Copia `.env.example` a `.env` para cambiar valores.
 | `DEGRADED_LATENCY_MS` | `300` | Latencia a partir de la cual una sede está en atención |
 | `WATCHDOG_INTERVAL_SECONDS` | `30` | Cada cuánto revisa sedes silenciosas |
 | `CORS_ORIGINS` | `http://localhost:5173` | Orígenes del frontend permitidos |
+| `RETENTION_DAYS` | `90` | Días que se guardan presencia, mediciones y alertas (purga diaria) |
 
 ## Estados de una sede
 
@@ -98,7 +117,7 @@ Copia `.env.example` a `.env` para cambiar valores.
 
 Son `unknown_devices`, `critical_device`, `internet_down` y `unusual_arrival`, más `site_offline` del watchdog. Se notifican **solo al aparecer o resolverse**. Puedes **reconocer** una alerta: deja de contar para el estado de la sede, pero sigue visible y queda en el historial y en la auditoría.
 
-Canales de notificación: webhook, Telegram, correo SMTP y WhatsApp Cloud API. Los destinos se guardan completos, pero la API solo devuelve una pista enmascarada.
+Canales de notificación: webhook, Telegram, correo SMTP y WhatsApp Cloud API. Los destinos se guardan cifrados y la API solo devuelve una pista enmascarada.
 
 ## Administración
 
@@ -119,7 +138,11 @@ Los visores solo leen el panel.
 ## Seguridad
 
 - Contraseñas con `scrypt` y sesiones firmadas con HMAC (solo biblioteca estándar).
-- Límite de intentos de login: 5 fallos por IP y correo, bloqueo de 15 minutos. El contador vive en memoria del proceso.
+- Límite de intentos de login y de cambio de contraseña: 5 fallos por IP y cuenta, bloqueo de 15 minutos. El contador se guarda en la base.
+- Cambio de contraseña desde el panel; al cambiarla se cierran las demás sesiones.
+- Tokens de agentes y destinos de notificación cifrados en reposo (Fernet, clave derivada de `SECRET_KEY`).
+- El stream en tiempo real usa un ticket de un solo uso de 30 s; el token de sesión no viaja en la URL.
+- Exportar y borrar los datos de un equipo por MAC: `GET` y `DELETE /api/v1/devices/{mac}` (solo admin). Ver `docs/PRIVACIDAD.md`.
 - Roles `admin` y `viewer`.
 - Los agentes se autentican con su propio token, no con la sesión.
 - `ENVIRONMENT=production` impide arrancar con la `SECRET_KEY` de desarrollo.
@@ -132,7 +155,7 @@ El esquema lo gestiona Alembic (`backend/migrations/`). Antes de cualquier migra
 
 - Multi-organización (tenants) y facturación.
 - Escaneo de redes sin autorización, bloqueo de intrusos y captura de paquetes.
-- Límite de login compartido entre varias instancias (requeriría Redis).
+- Tickets del stream compartidos entre varias instancias (viven en memoria del proceso).
 
 ## Producción
 
